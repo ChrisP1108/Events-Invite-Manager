@@ -18,8 +18,10 @@ class DashboardController extends AbstractApiController
      * Handles GET /eim/v1/dashboard.
      *
      * Returns all upcoming events the invitation group is registered for, along
-     * with RSVP details and published newsletters for each. Requires the RSVP
-     * flow to be fully complete (next_action === dashboard_redirect or declined).
+     * with RSVP details and published newsletters for each. Requires the whole
+     * invitation — the parent and every child event — to be complete
+     * (RsvpBundle::isComplete()). Newsletters and the registry follow
+     * eventFlowAllowsGuestContent().
      */
     public function handleDashboard(WP_REST_Request $request): WP_REST_Response
     {
@@ -33,15 +35,14 @@ class DashboardController extends AbstractApiController
             );
         }
 
-        if (!$result->isComplete() || $result->event === null || $result->group === null) {
-            return new WP_REST_Response(
-                [
-                    'success'     => false,
-                    'message'     => 'Please complete the RSVP flow before accessing the dashboard.',
-                    'next_action' => $result->nextAction,
-                ],
-                403
-            );
+        if ($result->event === null || $result->group === null) {
+            return new WP_REST_Response(['success' => false, 'message' => 'Event or invitation group not found.'], 404);
+        }
+
+        // The whole invitation (parent and child events) must be complete,
+        // not just the parent — the same rule as the QR redirect and the theme.
+        if (($incomplete = $this->incompleteInvitationResponse($code, 'accessing the dashboard')) !== null) {
+            return $incomplete;
         }
 
         // Pass requireAttendingMembers: false so every invited event appears on the
@@ -54,7 +55,8 @@ class DashboardController extends AbstractApiController
             $flow        = $entry['flow'];
             $event       = $entry['event'];
             $targetCode  = $entry['code'];
-            $newsletters = $flow->nextAction === RsvpFlowResult::ACTION_DASHBOARD_REDIRECT
+            $contentAllowed = $this->eventFlowAllowsGuestContent($flow);
+            $newsletters    = $contentAllowed
                 ? Newsletter::publishedForEvent($event->id)
                 : [];
 
@@ -71,7 +73,7 @@ class DashboardController extends AbstractApiController
                 'edit_rsvp_url'     => $this->buildRsvpEditUrl($event, $targetCode),
                 'event'             => $this->dashboardEventPayload($event),
                 'rsvp'              => $this->rsvpSummaryPayload($flow, $targetCode),
-                'registry'          => $flow->nextAction === RsvpFlowResult::ACTION_DASHBOARD_REDIRECT
+                'registry'          => $contentAllowed
                     ? $this->registryPayloadForEvent($event, $entry['group'])
                     : $this->emptyRegistryPayload(),
                 'newsletters'       => array_map(
@@ -91,6 +93,7 @@ class DashboardController extends AbstractApiController
         return new WP_REST_Response([
             'success'       => true,
             'dashboard_url' => $result->dashboardUrl,
+            'bundle'        => $this->bundleSummaryPayload($code),
             'events'        => $events,
         ], 200);
     }

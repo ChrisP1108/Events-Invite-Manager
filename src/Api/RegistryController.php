@@ -31,15 +31,12 @@ class RegistryController extends AbstractApiController
             );
         }
 
-        if (!$result->isComplete() || $result->event === null || $result->group === null) {
-            return new WP_REST_Response(
-                [
-                    'success'     => false,
-                    'message'     => 'Please complete the RSVP flow before viewing the registry.',
-                    'next_action' => $result->nextAction,
-                ],
-                403
-            );
+        if ($result->event === null || $result->group === null) {
+            return new WP_REST_Response(['success' => false, 'message' => 'Event or invitation group not found.'], 404);
+        }
+
+        if (($incomplete = $this->incompleteInvitationResponse($code, 'viewing the registry')) !== null) {
+            return $incomplete;
         }
 
         $targetEventId = (int) ($request->get_param('event_id') ?? 0);
@@ -98,15 +95,12 @@ class RegistryController extends AbstractApiController
             );
         }
 
-        if (!$result->isComplete() || $result->event === null || $result->group === null) {
-            return new WP_REST_Response(
-                [
-                    'success'     => false,
-                    'message'     => 'Please complete the RSVP flow before updating the registry.',
-                    'next_action' => $result->nextAction,
-                ],
-                403
-            );
+        if ($result->event === null || $result->group === null) {
+            return new WP_REST_Response(['success' => false, 'message' => 'Event or invitation group not found.'], 404);
+        }
+
+        if (($incomplete = $this->incompleteInvitationResponse($code, 'updating the registry')) !== null) {
+            return $incomplete;
         }
 
         $entry = $this->dashboardEntryForEvent($this->registeredDashboardEntries($result, $code, true), $eventId);

@@ -49,7 +49,17 @@ Every parent-to-child sync runs inside its own transaction and is checked end-to
 
 On the invitee dashboard, a parent event's bundle (including its children) stays visible as upcoming for as long as **any** of its children haven't ended yet — so a reception that runs later than the ceremony doesn't disappear from the dashboard just because the ceremony itself is over.
 
-Guardrails: only one hierarchy level is supported (no grandchildren); deleting a parent is blocked while it still has linked children (enforced by the `Event` model itself, not just the admin page); removing someone from the parent, or deleting an entire invitation group, is blocked (not partially applied) whenever doing so would discard a child event's existing RSVP/food/lodging/seating/notes data. Messages, the registry, and newsletters remain scoped to the parent event in this version — child events are RSVP-only.
+Guardrails: only one hierarchy level is supported (no grandchildren); deleting a parent is blocked while it still has linked children (enforced by the `Event` model itself, not just the admin page); removing someone from the parent, or deleting an entire invitation group, is blocked (not partially applied) whenever doing so would discard a child event's existing RSVP/food/lodging/seating/notes data. Messages belong to the parent invitation (a child event's ID is accepted and mapped to the parent's conversation); the registry and newsletters are linked per event.
+
+**Invitation-wide completion.** An invitation is complete only when the parent **and every child event** it is authorised for are complete by their own rules (everyone answered; attending guests have every required menu and lodging choice). `RsvpBundle::isComplete()` (`EventsInviteManager\Services`, built by `RsvpBundleResolver`) is the single definition: the QR redirect handler, `GET /dashboard`, `/newsletters`, `/registry`, the combined endpoint and the theme all use it, and `GET /rsvp` / `POST /register` responses carry it as an additive `bundle` summary (`is_complete`, `next_action`, `incomplete_event_ids`, `dashboard_url`, `rsvp_url`). A child whose inherited group is missing (sync incomplete) is reported as unavailable and doesn't block completion.
+
+### Combined RSVP (`/rsvp-bundle`)
+`GET /wp-json/eim/v1/rsvp-bundle` returns a whole invitation — the parent and its children — in one payload: every person, every event with its access state (`open`, `not-open`, `closed`, `attendance-locked`), per-person answers, menu and lodging options, each person's anticipated arrival, the invitation-wide note, length `limits`, the allowed `arrival_window`, and a `revision` token. Contact details are not included.
+
+`POST /wp-json/eim/v1/rsvp-bundle` saves the whole invitation in **one transaction**: it locks the family's invitation groups, validates everything (authorisation, people on the invitation, each event's RSVP window and attendance lock, required menu choices for attending guests, lodging for attending guests of lodging events, valid options for that event, arrival dates within the window, length limits), writes, re-reads and verifies what it wrote, then commits — or rolls back and changes nothing. A stale `expected_revision` is refused with 409 so one guest can't silently overwrite another's answers. Members omitted from an event keep their answer; a pending member is never declined implicitly. The response reports `was_complete` and `newly_completed` (computed inside the lock) so a front end can run a one-time completion action. Writes are throttled per code (30/hour).
+
+### Anticipated Arrival
+Each person attending any event on an invitation can give an optional anticipated **first arrival** for the event family (the weekend, not each event): a date, a date and time, or "not sure yet". It is stored once per person per parent invitation group (`eim_rsvp_arrivals`, schema v48) and shared by the parent and all children; it never carries over to an unrelated invitation. Dates/times are local to the family's time zone (stored with the row). It is shown in the guest dashboard payload, the Invited Invitees table, the RSVP Details modal, and the event CSV/JSON exports (`Anticipated Arrival`, `Arrival Date`, `Arrival Time`, `Arrival Time Zone`). It is cleared when the person attends nothing, and removed with the person or invitation.
 
 ### Venue Assignment
 Each event can have a single venue selected from the location library. Typing in the venue field triggers a live search and shows matching locations with their addresses. Selecting a location auto-fills the hidden address fields and displays the formatted address below the input as read-only confirmation text.
@@ -68,7 +78,7 @@ A full gifts and registry system, managed from the **Gifts & Registry** admin ta
 The Gifts admin table supports AJAX live search, sortable columns, and bulk operations.
 
 ### Invitee Messaging
-A conversation thread system between invitees and the admin, scoped per event and per connection group. Invitees can send messages through the frontend REST API; admins read and reply from the **Messages** admin tab. Each thread is grouped by connection group and event. Admin replies are flagged as `is_admin_reply` and are always marked read. Unread message counts are surfaced in the admin list so nothing is missed.
+A conversation thread system between invitees and the admin, one thread per invitation (the parent event's invitation group). It works for couples and families with a connection group and for individual invitees without one — no artificial connection group is needed. The thread is always resolved on the server from the confirmation code, so one code can't read another invitation's conversation. Invitees send messages through the frontend REST API; admins read and reply from the **Messages** admin tab (the **From** column names the connection group, or the individual for an individual invitation) and from an event's **Messages** tab (one row per invitation). Admin replies are flagged as `is_admin_reply` and are always marked read. Unread message counts are surfaced in the admin list so nothing is missed. Messages written before schema v48 were threaded by connection group only; the upgrade assigns them to their invitation when that is unambiguous, and any that can't be assigned stay visible in their connection group's thread.
 
 ### Event Notes
 A **Notes** tab on each event's edit screen holds private planning notes (administrators only; never returned by the REST API). Each note is plain text with line breaks, can be tagged with categories from the shared category library, and records when it was added (and by whom) and when it was last edited. Notes can be edited or deleted one at a time, or deleted in bulk.
@@ -219,8 +229,10 @@ JSON endpoints powering the front-end RSVP experience, invitee dashboard, regist
 | `GET`  | `/wp-json/eim/v1/registry`          | Returns registry gifts for all complete, upcoming events accessible from the QR code |
 | `POST` | `/wp-json/eim/v1/registry/purchase` | Marks or unmarks a registry gift as purchased by the invitation group |
 | `POST` | `/wp-json/eim/v1/request-guest`     | Submits a pending request to add an additional guest to the invitation group |
-| `GET`  | `/wp-json/eim/v1/messages`          | Returns all messages in the event/group conversation thread |
-| `POST` | `/wp-json/eim/v1/messages`          | Sends a new message from the invitee to the admin for a specific event |
+| `GET`  | `/wp-json/eim/v1/messages`          | Returns the invitation's conversation thread (`event_id` optional) |
+| `POST` | `/wp-json/eim/v1/messages`          | Sends a new message from the invitee to the hosts (`event_id` optional) |
+| `GET`  | `/wp-json/eim/v1/rsvp-bundle`       | The whole invitation (parent + children): people, per-event answers, options, arrivals, access, revision |
+| `POST` | `/wp-json/eim/v1/rsvp-bundle`       | Saves the whole invitation in one verified transaction |
 
 ### Add to Calendar Shortcode
 A `[eim_calendar_links]` shortcode that renders "Add to Calendar" buttons on any WordPress page. It reads the `?eim_confirmation` query parameter from the URL, looks up the matching event, and generates calendar links for Google Calendar, Apple iCal, and Outlook. By default it uses the event's timed start/end datetime; it can also render an all-day Save the Date span for destination weekends or output both sets. Requires the `spatie/calendar-links` Composer package.
@@ -450,6 +462,8 @@ Marks or unmarks a gift as purchased for a specific event. A group can only unma
 
 **Fields:** `confirmation_code`, `event_id`, `gift_id`, `is_purchased` (boolean, defaults to `true`).
 
+`/dashboard`, `/newsletters` and `/registry` (including purchase) require the whole invitation — parent and children — to be complete; a 403 includes `next_action` and a `bundle` summary. `dietary_notes` sent to `POST /register` is limited to 500 characters (the column size).
+
 ### `POST /wp-json/eim/v1/request-guest`
 
 Submits a request for an additional guest to be added to the invitation group. The request is stored for admin review and approval.
@@ -458,15 +472,45 @@ Submits a request for an additional guest to be added to the invitation group. T
 
 ### `GET /wp-json/eim/v1/messages`
 
-Returns all messages in the event/group conversation thread. The `event_id` must match the QR code's event.
+Returns the invitation's conversation (invitee messages and admin replies, oldest first), with `event_id` (the parent), `invitation_group_id`, `connection_group_id` (null for an individual invitation) and `max_length`. `event_id` is optional; when given it must be the code's own event or one of its children (anything else is 403).
 
-**Fields:** `confirmation_code`, `event_id`.
+**Fields:** `confirmation_code`, `event_id` (optional).
 
 ### `POST /wp-json/eim/v1/messages`
 
-Sends a new invitee message for a specific event/group thread.
+Sends a new invitee message to the invitation's thread (throttled to 20 per hour per code; capped at 5,000 characters). Returns `message_id` and the stored `item`.
 
-**Fields:** `confirmation_code`, `event_id`, `message`.
+**Fields:** `confirmation_code`, `message`, `event_id` (optional).
+
+### `GET /wp-json/eim/v1/rsvp-bundle` and `POST /wp-json/eim/v1/rsvp-bundle`
+
+See **Combined RSVP** above. POST body:
+
+```json
+{
+  "confirmation_code": "…",
+  "expected_revision": "…",
+  "events": [{
+    "event_id": 4,
+    "members": [{ "invitee_id": 17, "rsvp_status": "attending", "food_option_id": 5, "beverage_option_id": 9, "dietary_notes": "…" }],
+    "lodging_id": 3, "lodging_booked": true, "lodging_notes": ""
+  }],
+  "arrivals": [{ "invitee_id": 17, "status": "datetime", "date": "2027-06-11", "time": "15:30" }],
+  "rsvp_notes": "…"
+}
+```
+
+Arrival `status` is `unanswered` (clears it), `unknown`, `date` or `datetime`. Validation errors come back as 422 with dotted keys such as `events.4.members.17.food_option_id`, `events.4.lodging` and `arrivals.17.arrival_date`.
+
+### Guest content visibility
+
+Newsletters and the registry are shown to invitations whose whole invitation is complete **and** that have someone attending the event. A site can show them to every completed invitation, including ones that declined everything:
+
+```php
+add_filter('eim_guest_content_requires_attendance', '__return_false');
+```
+
+Authorisation and publication checks apply either way.
 
 ---
 
@@ -494,7 +538,8 @@ Sends a new invitee message for a specific event/group thread.
 | `{prefix}eim_gifts` | Global gift library — name, description, price, website URL, and image attachment |
 | `{prefix}eim_gift_events` | Pivot table linking gifts to events |
 | `{prefix}eim_gift_purchases` | Purchase status per gift+event: is_purchased, purchased_at, purchased_by_group_id |
-| `{prefix}eim_event_messages` | Invitee/admin message threads, scoped per event and connection group |
+| `{prefix}eim_event_messages` | Invitee/admin message threads, per event and invitation group (`invitation_group_id`, v48); `connection_group_id` is 0 for individual invitations |
+| `{prefix}eim_rsvp_arrivals` | Anticipated first arrival per person per parent invitation group (v48) |
 | `{prefix}eim_requested_invitee_add_ons` | Pending guest requests submitted by invitees via the REST API, awaiting admin approval |
 | `{prefix}eim_newsletters` | Newsletter post records with title, HTML content, status, and publish date |
 | `{prefix}eim_newsletter_events` | Pivot table linking newsletters to one or more events |
@@ -517,6 +562,7 @@ Sends a new invitee message for a specific event/group thread.
 - **`eim_change` hook:** `EimChangeEvent::dispatch(string $type, string $changeType, mixed $data)` fires `do_action('eim_change', $event)` after every successful create, update, or delete. The `EimChangeEvent` value object (in `EventsInviteManager\Hooks\EimChangeEvent`) carries `TYPE_*` and `ADDED`/`EDITED`/`DELETED` constants. For deletes, the data snapshot is captured before the record is removed.
 - **REST API architecture:** `RestController` is a slim router. Each feature area has its own controller class (`RsvpController`, `DashboardController`, `NewsletterController`, `RegistryController`, `GuestRequestController`, `MessagesController`) extending `AbstractApiController`, which holds all shared payload-building helpers.
 - **Parent/child event architecture:** `ChildEventInvitationSync` (`EventsInviteManager\Services`) is the transactional orchestrator for keeping a child event's materialized invitation groups in sync with its parent — it wraps a parent-side mutation and all of its child-side effects in one transaction whenever the event actually has children, and exposes the explicit `linkChildEvent()` / `unlinkChildEvent()` / `reconcile()` operations used by the admin's Child Events tab. Every write inside `InvitationGroup`'s inheritance-propagation methods (`createInheritedFrom()`, `reconcileInheritedGroup()`, and the private `*ToInheritedChildren()`/`deleteInheritedChildGroups()` helpers) checks its own result and returns/bubbles up failure rather than continuing silently, so a mid-cascade database error rolls back the whole mutation instead of committing a parent and its children out of sync. `reconcileInheritedGroup()` is a genuine diff against the parent's current membership (add missing members, remove stale-but-untouched ones, fix a mismatched primary or sort order) — not just a re-run of the initial creation step, so "Resync Guest List to Children" can actually repair an existing child group, not only create a missing one. `RelatedEventAccessResolver` centralizes the REST layer's cross-event authorization: given a confirmation code and an optional target `event_id`, it verifies the QR's own group actually belongs to the QR's own event, then verifies the target is a direct child of that event, before handing back the resolved `Event`/`InvitationGroup` pair — it never authorizes access based on a shared invitee alone, and it never creates data (that only happens through a live mutation or the explicit reconcile action).
+- **Tests:** `tests/run.php` runs integration tests through the real REST server against a **separate** database (it refuses any name without "test"): copy the site database (`mysqldump local | mysql local_eim_test`), then `EIM_TEST_DB=local_eim_test EIM_TEST_DB_HOST=localhost:/path/to/mysqld.sock [EIM_SOURCE_DB=local] php tests/run.php`. Fixtures are tagged `[EIM TEST]` and removed afterwards; with `EIM_SOURCE_DB` the migration test checks every pre-existing response row is unchanged.
 - **Server-rendered template integration:** `RsvpFlowResolver::resolveConfirmationCodeToArray(string $confirmationCode): array|false` resolves a confirmation code straight to a flat, snake_case-keyed array — event, group, per-member RSVP/menu/lodging state (including each member's `sort_order`), and QR code URLs — without going through the REST API. Intended for WordPress theme page templates that need RSVP state server-side (e.g. rendering a custom RSVP page in PHP rather than via `fetch()`), sparing them an extra HTTP round-trip. Returns `false` when the code doesn't resolve.
 
 ---

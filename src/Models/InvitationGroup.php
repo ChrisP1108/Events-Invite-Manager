@@ -714,6 +714,11 @@ final class InvitationGroup
             return ['ok' => false, 'reason' => 'db_error'];
         }
 
+        // Their arrival belongs to this invitation only.
+        if (!RsvpArrival::delete($group->id, $inviteeId)) {
+            return ['ok' => false, 'reason' => 'db_error'];
+        }
+
         $remaining = (int) $wpdb->get_var(
             $wpdb->prepare("SELECT COUNT(*) FROM {$membersTable} WHERE group_id = %d", $group->id)
         );
@@ -1036,6 +1041,9 @@ final class InvitationGroup
         if ($wpdb->delete($membersTable, ['group_id' => $groupId]) === false) {
             return ['ok' => false, 'reason' => 'db_error'];
         }
+        if (!RsvpArrival::deleteForGroup($groupId)) {
+            return ['ok' => false, 'reason' => 'db_error'];
+        }
         QrCode::deleteForGroup($groupId);
         if ($wpdb->delete(DatabaseManager::invitationGroupsTable(), ['id' => $groupId]) === false) {
             return ['ok' => false, 'reason' => 'db_error'];
@@ -1068,6 +1076,7 @@ final class InvitationGroup
         }
 
         $wpdb->delete($membersTable, ['invitee_id' => $inviteeId]);
+        RsvpArrival::deleteForInvitee($inviteeId);
 
         foreach ($groupIds as $rawGroupId) {
             $groupId = (int) $rawGroupId;
@@ -1124,6 +1133,7 @@ final class InvitationGroup
         }
 
         $wpdb->delete($groupsTable, ['event_id' => $eventId]);
+        RsvpArrival::deleteForEvent($eventId);
     }
 
     // -------------------------------------------------------------------------

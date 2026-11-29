@@ -11,6 +11,7 @@ use EventsInviteManager\Api\RestController;
 use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\QrCode;
+use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpFlowResolver;
 use EventsInviteManager\Shortcodes\CalendarLinksShortcode;
 use EventsInviteManager\Updates\GitHubUpdater;
@@ -82,8 +83,10 @@ final class Plugin
      *   2. This hook looks up the QR code, event, and current RSVP flow state.
      *   3. If RSVP has not opened yet and a before-start page is configured,
      *      redirects to {before_start_page_url}?eim_confirmation={code}.
-     *   4. If the RSVP flow is complete, redirects to the dashboard page unless
-     *      the request explicitly asks to edit the RSVP.
+     *   4. If the whole invitation is complete — the code's event and every
+     *      child event (RsvpBundle::isComplete()) — redirects to the dashboard
+     *      page unless the request explicitly asks to edit the RSVP. The
+     *      parent's RSVP alone being complete is not enough.
      *   5. Otherwise redirects to the configured RSVP page, preserving the
      *      confirmation code and edit flag when present.
      *
@@ -147,12 +150,12 @@ final class Plugin
             exit;
         }
 
-        // Redirect to the dashboard if the flow is complete
+        // Redirect to the dashboard once the whole invitation is complete
         if (
             !$isEditRequest
             &&
             $flowResult->success
-            && $flowResult->isComplete()
+            && (new RsvpBundleResolver())->isComplete($code)
             && $flowResult->dashboardUrl !== null
             && $this->isPublishedPage($event->dashboardPageId)
         ) {

@@ -31,15 +31,12 @@ class NewsletterController extends AbstractApiController
             );
         }
 
-        if (!$result->isComplete() || $result->event === null || $result->group === null) {
-            return new WP_REST_Response(
-                [
-                    'success'     => false,
-                    'message'     => 'Please complete the RSVP flow before viewing newsletters.',
-                    'next_action' => $result->nextAction,
-                ],
-                403
-            );
+        if ($result->event === null || $result->group === null) {
+            return new WP_REST_Response(['success' => false, 'message' => 'Event or invitation group not found.'], 404);
+        }
+
+        if (($incomplete = $this->incompleteInvitationResponse($code, 'viewing newsletters')) !== null) {
+            return $incomplete;
         }
 
         // Cross-event: gather upcoming registered events for this primary invitee.

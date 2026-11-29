@@ -267,6 +267,7 @@
 
             const eventId   = Number(btn.dataset.eventId   || 0);
             const groupId   = Number(btn.dataset.groupId   || 0);
+            const invitationGroupId = Number(btn.dataset.invitationGroupId || 0);
             const groupName = btn.dataset.groupName || 'Thread';
 
             const threadRow = document.createElement('tr');
@@ -278,16 +279,17 @@
             threadRow.appendChild(td);
             row.after(threadRow);
 
-            this.#loadThread(td, eventId, groupId, groupName);
+            this.#loadThread(td, eventId, groupId, groupName, invitationGroupId);
         }
 
-        async #loadThread(td, eventId, groupId, groupName) {
+        async #loadThread(td, eventId, groupId, groupName, invitationGroupId = 0) {
             try {
                 const url = new URL(ajaxurl, window.location.href);
                 url.searchParams.set('action',   'eim_get_group_messages');
                 url.searchParams.set('nonce',    config.getMessagesNonce || '');
                 url.searchParams.set('event_id', String(eventId));
                 url.searchParams.set('group_id', String(groupId));
+                url.searchParams.set('invitation_group_id', String(invitationGroupId));
 
                 const { success, data } = await fetch(url, { credentials: 'same-origin' }).then(r => r.json());
 
@@ -296,14 +298,14 @@
                     return;
                 }
 
-                this.#renderThread(td, eventId, groupId, groupName, data.messages || []);
+                this.#renderThread(td, eventId, groupId, groupName, data.messages || [], invitationGroupId);
             } catch (err) {
                 console.error('[EIM] Load thread failed:', err);
                 td.innerHTML = '<p style="color:#d63638;padding:14px 18px;">Unexpected error.</p>';
             }
         }
 
-        #renderThread(td, eventId, groupId, groupName, messages) {
+        #renderThread(td, eventId, groupId, groupName, messages, invitationGroupId = 0) {
             const panel = document.createElement('div');
             panel.style.cssText = 'padding:14px 18px 16px;background:#f6f7f7;border-top:2px solid #2271b1;';
 
@@ -343,7 +345,7 @@
                 sendBtn.disabled = true;
                 sendBtn.textContent = 'Sending…';
                 try {
-                    await this.#sendReply(td, eventId, groupId, groupName, text, textarea, msgList);
+                    await this.#sendReply(td, eventId, groupId, groupName, text, textarea, msgList, invitationGroupId);
                 } finally {
                     sendBtn.disabled = false;
                     sendBtn.textContent = 'Send Reply';
@@ -395,13 +397,14 @@
             return wrap;
         }
 
-        async #sendReply(td, eventId, groupId, groupName, text, textarea, msgList) {
+        async #sendReply(td, eventId, groupId, groupName, text, textarea, msgList, invitationGroupId = 0) {
             try {
                 const body = new URLSearchParams({
                     action:   'eim_reply_to_message',
                     nonce:    config.replyNonce || '',
                     event_id: String(eventId),
                     group_id: String(groupId),
+                    invitation_group_id: String(invitationGroupId),
                     message:  text,
                 });
                 const { success, data } = await fetch(ajaxurl, {

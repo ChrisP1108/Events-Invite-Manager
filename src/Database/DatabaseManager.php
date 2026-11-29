@@ -18,7 +18,7 @@ final class DatabaseManager
     /**
      * The current database schema version.
      */
-    private const SCHEMA_VERSION = '47';
+    private const SCHEMA_VERSION = '48';
 
     /**
      * The database table names.
@@ -52,6 +52,7 @@ final class DatabaseManager
     private const EVENT_MESSAGES_TABLE                   = 'eim_event_messages';
     private const REQUESTED_INVITEE_ADD_ONS_TABLE        = 'eim_requested_invitee_add_ons';
     private const EVENT_NOTES_TABLE                      = 'eim_event_notes';
+    private const RSVP_ARRIVALS_TABLE                    = 'eim_rsvp_arrivals';
 
     /**
      * Upgrades the database schema if necessary.
@@ -65,6 +66,7 @@ final class DatabaseManager
         }
         self::createTables();
         self::maybeMigrateBudgetLineItems();
+        self::maybeBackfillMessageInvitationGroups();
         update_option('eim_db_version', self::SCHEMA_VERSION, false);
     }
 
@@ -485,7 +487,8 @@ final class DatabaseManager
             CREATE TABLE {$eventMessagesTable} (
                 id                  BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
                 event_id            BIGINT(20) UNSIGNED NOT NULL,
-                connection_group_id BIGINT(20) UNSIGNED NOT NULL,
+                connection_group_id BIGINT(20) UNSIGNED NOT NULL DEFAULT 0,
+                invitation_group_id BIGINT(20) UNSIGNED NULL DEFAULT NULL,
                 message             TEXT                NOT NULL,
                 is_read             TINYINT(1)          NOT NULL DEFAULT 0,
                 is_admin_reply      TINYINT(1)          NOT NULL DEFAULT 0,
@@ -493,7 +496,8 @@ final class DatabaseManager
                 PRIMARY KEY (id),
                 KEY event_id (event_id),
                 KEY connection_group_id (connection_group_id),
-                KEY event_group (event_id, connection_group_id)
+                KEY event_group (event_id, connection_group_id),
+                KEY event_invitation_group (event_id, invitation_group_id)
             ) ENGINE=InnoDB {$charset};";
 
         $sql .= "CREATE TABLE {$requestedInviteeAddOnsTable} (
@@ -524,6 +528,7 @@ final class DatabaseManager
             ) ENGINE=InnoDB {$charset};";
 
         $sql .= self::eventNotesTableSql();
+        $sql .= self::rsvpArrivalsTableSql();
 
         dbDelta($sql);
     }
@@ -556,6 +561,148 @@ final class DatabaseManager
                 KEY event_id (event_id),
                 KEY created_at (created_at)
             ) ENGINE=InnoDB {$charset};";
+    }
+
+    /**
+     * CREATE TABLE statement for anticipated arrivals (schema v48). Shared by
+     * createTables() and maybeCreateRsvpArrivalsTable().
+     *
+     * One optional row per person per parent invitation: when that person
+     * expects to first arrive for the event family (the wedding weekend), not
+     * for any single event. event_id is the family's root (parent or
+     * standalone) event and invitation_group_id is that event's invitation
+     * group, so the answer is shared by the parent and every child event but
+     * never leaks into an unrelated invitation.
+     *
+     * - No row: the guest hasn't answered (the field is optional).
+     * - is_unknown = 1: the guest said they don't know yet (date/time NULL).
+     * - arrival_date set, arrival_time NULL: date known, time unknown.
+     * - Both set: date and local time in `timezone` (the event's zone when saved).
+     *
+     * @return string
+     */
+    public static function rsvpArrivalsTableSql(): string
+    {
+        global $wpdb;
+
+        $table   = self::rsvpArrivalsTable();
+        $charset = $wpdb->get_charset_collate();
+
+        return "CREATE TABLE {$table} (
+                id                  BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+                event_id            BIGINT(20) UNSIGNED NOT NULL,
+                invitation_group_id BIGINT(20) UNSIGNED NOT NULL,
+                invitee_id          BIGINT(20) UNSIGNED NOT NULL,
+                arrival_date        DATE                NULL DEFAULT NULL,
+                arrival_time        TIME                NULL DEFAULT NULL,
+                is_unknown          TINYINT(1)          NOT NULL DEFAULT 0,
+                timezone            VARCHAR(64)         NOT NULL DEFAULT '',
+                created_at          DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at          DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY group_invitee (invitation_group_id, invitee_id),
+                KEY event_id (event_id),
+                KEY invitee_id (invitee_id)
+            ) ENGINE=InnoDB {$charset};";
+    }
+
+    /**
+     * Creates the arrivals table on its own, idempotently. Called by the
+     * feature's model before use so a silent dbDelta failure during an upgrade
+     * can't leave guests unable to save their RSVP.
+     *
+     * @return void
+     */
+    public static function maybeCreateRsvpArrivalsTable(): void
+    {
+        global $wpdb;
+
+        static $checked = false;
+
+        if ($checked) {
+            return;
+        }
+
+        $checked = true;
+        $table   = self::rsvpArrivalsTable();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table) {
+            return;
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta(self::rsvpArrivalsTableSql());
+    }
+
+    /**
+     * Repeatable migration (schema v48): threads messages by invitation group,
+     * and gives connection_group_id a default of 0.
+     *
+     * Messages used to be threaded by event + connection group only, which
+     * left invitees without a connection group unable to message at all. New
+     * messages also record the parent invitation group. Existing rows get it
+     * here when it can be determined unambiguously: exactly one invitation
+     * group of the message's event resolves to the message's connection group
+     * (ConnectionGroup::forInvitationGroup(), the rule the guest API used when
+     * the message was written).
+     *
+     * Rows that stay NULL (ambiguous or orphaned) keep working through the
+     * legacy connection-group thread lookup in EventMessage. Only NULL rows
+     * are touched, so running it again changes nothing.
+     *
+     * @return void
+     */
+    public static function maybeBackfillMessageInvitationGroups(): void
+    {
+        global $wpdb;
+
+        $table = self::eventMessagesTable();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) !== $table) {
+            return;
+        }
+
+        $column = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM {$table} LIKE %s", 'invitation_group_id')); // phpcs:ignore
+        if ($column === null) {
+            return;
+        }
+
+        // dbDelta only compares quoted defaults, so set this one explicitly:
+        // individual invitations (no connection group) store 0.
+        $cgColumn = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM {$table} LIKE %s", 'connection_group_id')); // phpcs:ignore
+        if ($cgColumn !== null && $cgColumn->Default === null) {
+            $wpdb->query("ALTER TABLE {$table} ALTER COLUMN connection_group_id SET DEFAULT 0"); // phpcs:ignore
+        }
+
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $pairs = $wpdb->get_results(
+            "SELECT DISTINCT event_id, connection_group_id FROM {$table}
+             WHERE invitation_group_id IS NULL AND connection_group_id > 0"
+        );
+
+        foreach ($pairs ?? [] as $pair) {
+            $eventId           = (int) $pair->event_id;
+            $connectionGroupId = (int) $pair->connection_group_id;
+            $matches           = [];
+
+            foreach (\EventsInviteManager\Models\InvitationGroup::forEvent($eventId) as $group) {
+                if (\EventsInviteManager\Models\ConnectionGroup::forInvitationGroup($group)?->id === $connectionGroupId) {
+                    $matches[] = $group->id;
+                }
+            }
+
+            if (count($matches) !== 1) {
+                continue;
+            }
+
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$table} SET invitation_group_id = %d
+                 WHERE invitation_group_id IS NULL AND event_id = %d AND connection_group_id = %d", // phpcs:ignore
+                $matches[0],
+                $eventId,
+                $connectionGroupId
+            ));
+        }
     }
 
     /** @return string Fully-qualified events table name. */
@@ -804,5 +951,12 @@ final class DatabaseManager
     {
         global $wpdb;
         return $wpdb->prefix . self::EVENT_NOTES_TABLE;
+    }
+
+    /** @return string Fully-qualified anticipated arrivals table name. */
+    public static function rsvpArrivalsTable(): string
+    {
+        global $wpdb;
+        return $wpdb->prefix . self::RSVP_ARRIVALS_TABLE;
     }
 }

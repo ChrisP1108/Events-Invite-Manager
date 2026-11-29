@@ -25,6 +25,8 @@ use EventsInviteManager\Services\RsvpFlowResolver;
  *   POST /wp-json/eim/v1/request-guest        → GuestRequestController::handleRequestGuest
  *   GET  /wp-json/eim/v1/messages             → MessagesController::handleGetMessages
  *   POST /wp-json/eim/v1/messages             → MessagesController::handlePostMessage
+ *   GET  /wp-json/eim/v1/rsvp-bundle          → RsvpBundleController::handleGetBundle
+ *   POST /wp-json/eim/v1/rsvp-bundle          → RsvpBundleController::handleSaveBundle
  */
 class RestController
 {
@@ -36,6 +38,7 @@ class RestController
     private RegistryController $registry;
     private GuestRequestController $guestRequest;
     private MessagesController $messages;
+    private RsvpBundleController $bundle;
 
     public function __construct(?RsvpFlowResolver $resolver = null)
     {
@@ -45,6 +48,7 @@ class RestController
         $this->registry     = new RegistryController($resolver);
         $this->guestRequest = new GuestRequestController($resolver);
         $this->messages     = new MessagesController($resolver);
+        $this->bundle       = new RsvpBundleController($resolver);
     }
 
     public function register(): void
@@ -162,13 +166,15 @@ class RestController
                 ],
             ]);
 
+            // event_id is optional: messages always belong to the invitation's
+            // parent event, and a child event's ID is accepted and mapped to it.
             register_rest_route(self::NAMESPACE, '/messages', [
                 'methods'             => 'GET',
                 'callback'            => [$this->messages, 'handleGetMessages'],
                 'permission_callback' => '__return_true',
                 'args'                => [
-                    'confirmation_code' => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'event_id'          => ['required' => true, 'type' => 'integer', 'sanitize_callback' => 'absint'],
+                    'confirmation_code' => ['required' => true,  'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
+                    'event_id'          => ['required' => false, 'type' => 'integer', 'sanitize_callback' => 'absint'],
                 ],
             ]);
 
@@ -178,8 +184,30 @@ class RestController
                 'permission_callback' => '__return_true',
                 'args'                => [
                     'confirmation_code' => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'event_id'          => ['required' => true, 'type' => 'integer', 'sanitize_callback' => 'absint'],
+                    'event_id'          => ['required' => false, 'type' => 'integer', 'sanitize_callback' => 'absint'],
                     'message'           => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_textarea_field'],
+                ],
+            ]);
+
+            register_rest_route(self::NAMESPACE, '/rsvp-bundle', [
+                [
+                    'methods'             => 'GET',
+                    'callback'            => [$this->bundle, 'handleGetBundle'],
+                    'permission_callback' => '__return_true',
+                    'args'                => [
+                        'confirmation_code' => ['required' => true, 'type' => 'string', 'sanitize_callback' => 'sanitize_text_field'],
+                    ],
+                ],
+                [
+                    'methods'             => 'POST',
+                    'callback'            => [$this->bundle, 'handleSaveBundle'],
+                    'permission_callback' => '__return_true',
+                    // events/arrivals are validated field by field in the controller.
+                    'args'                => [
+                        'confirmation_code' => ['required' => true,  'type' => 'string', 'sanitize_callback' => 'sanitize_text_field'],
+                        'expected_revision' => ['required' => false, 'type' => 'string', 'sanitize_callback' => 'sanitize_text_field'],
+                        'rsvp_notes'        => ['required' => false, 'type' => 'string'],
+                    ],
                 ],
             ]);
 

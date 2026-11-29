@@ -92,7 +92,7 @@ final class MessagesPage extends AbstractAdminPage
                 $search,
                 [
                     ['value' => 'event',            'label' => 'Event'],
-                    ['value' => 'connection_group',  'label' => 'Connection Group'],
+                    ['value' => 'connection_group',  'label' => 'From'],
                     ['value' => 'message',           'label' => 'Message'],
                 ],
                 $field
@@ -115,7 +115,7 @@ final class MessagesPage extends AbstractAdminPage
                         <th style="width:15%;"><?= $this->sortLink('Event',            'event_name',            AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_MESSAGES]); ?></th>
                         <th style="width:35%;"><?= $this->sortLink('Message',         'message',               AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_MESSAGES]); ?></th>
                         <th style="width:9%;"><?= $this->sortLink('Status',           'is_read',               AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_MESSAGES]); ?></th>
-                        <th style="width:16%;"><?= $this->sortLink('Connection Group', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_MESSAGES]); ?></th>
+                        <th style="width:16%;"><?= $this->sortLink('From', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_MESSAGES]); ?></th>
                         <th style="width:11%;">Actions</th>
                     </tr>
                 </thead>
@@ -177,16 +177,22 @@ final class MessagesPage extends AbstractAdminPage
                     </span>
                 </td>
                 <td>
-                    <a href="<?= esc_url($cgUrl); ?>">
-                        <?= esc_html($msg->connectionGroupName ?? '—'); ?>
-                    </a>
+                    <?php if ($msg->connectionGroupName !== null): ?>
+                        <a href="<?= esc_url($cgUrl); ?>">
+                            <?= esc_html($msg->connectionGroupName); ?>
+                        </a>
+                    <?php else: ?>
+                        <?= esc_html($msg->threadName ?? '—'); ?>
+                        <?php if ($msg->threadName !== null): ?><span class="description" style="display:block;">Individual invitation</span><?php endif; ?>
+                    <?php endif; ?>
                 </td>
                 <td style="white-space:nowrap;">
                     <button type="button"
                             class="button button-small eim-msg-thread"
                             data-event-id="<?= esc_attr($msg->eventId); ?>"
                             data-group-id="<?= esc_attr($msg->connectionGroupId); ?>"
-                            data-group-name="<?= esc_attr($msg->connectionGroupName ?? ''); ?>">
+                            data-invitation-group-id="<?= esc_attr((string) ($msg->invitationGroupId ?? 0)); ?>"
+                            data-group-name="<?= esc_attr($msg->threadName ?? $msg->connectionGroupName ?? ''); ?>">
                         Thread
                     </button>
                     <button type="button"

@@ -43,7 +43,8 @@ class RsvpController extends AbstractApiController
 
         $result = $this->resolver->resolveFor($access->event, $access->group, $code);
 
-        return $this->flowResponse($result);
+        // Additive: the family-wide completion every router agrees on.
+        return $this->flowResponse($result, ['bundle' => $this->bundleSummaryPayload($code)]);
     }
 
     /**
@@ -201,6 +202,12 @@ class RsvpController extends AbstractApiController
                     if ($beverageId > 0 && !in_array($beverageId, $validBevIds, true)) {
                         $validationErrors['members.' . $inviteeId . '.beverage_option_id'] = 'Choose a valid beverage option for this event.';
                     }
+                }
+
+                // dietary_notes is a VARCHAR(500) column; reject rather than truncate.
+                if (array_key_exists('dietary_notes', $entry)
+                    && mb_strlen(sanitize_textarea_field((string) $entry['dietary_notes'])) > self::DIETARY_NOTES_MAX) {
+                    $validationErrors['members.' . $inviteeId . '.dietary_notes'] = sprintf('Dietary notes can be at most %d characters.', self::DIETARY_NOTES_MAX);
                 }
 
                 $submittedStatus = $this->submittedRsvpStatus(
@@ -417,6 +424,7 @@ class RsvpController extends AbstractApiController
                     [
                         'already_registered' => true,
                         'message'            => 'You are already registered for this event.',
+                        'bundle'             => $this->bundleSummaryPayload($code),
                     ]
                 );
             }
@@ -444,6 +452,7 @@ class RsvpController extends AbstractApiController
             [
                 'already_registered' => false,
                 'message'            => 'You have successfully registered for the event!',
+                'bundle'             => $this->bundleSummaryPayload($code),
             ]
         );
     }
@@ -636,89 +645,6 @@ class RsvpController extends AbstractApiController
     }
 
     /**
-     * @param array<string,mixed> $source
-     * @param int[]               $validLodgingIds
-     * @return array{provided: bool, extras: array<string,mixed>, errors: array<string,string>}
-     */
-    private function parseLodgingSelection(array $source, array $validLodgingIds): array
-    {
-        $provided = array_key_exists('lodging_id', $source)
-            || array_key_exists('lodging_is_other', $source)
-            || array_key_exists('lodging_undisclosed', $source);
-
-        if (!$provided) {
-            return ['provided' => false, 'extras' => [], 'errors' => []];
-        }
-
-        $lodgingIsOther     = $this->toBool($source['lodging_is_other'] ?? false);
-        $lodgingUndisclosed = $this->toBool($source['lodging_undisclosed'] ?? false);
-        $lodgingId          = array_key_exists('lodging_id', $source) ? (int) $source['lodging_id'] : 0;
-        $errors             = [];
-
-        if ($lodgingIsOther && $lodgingUndisclosed) {
-            $errors['lodging'] = 'Choose either Other or Prefer not to disclose, not both.';
-        }
-
-        if (empty($errors)) {
-            if ($lodgingIsOther || $lodgingUndisclosed) {
-                return [
-                    'provided' => true,
-                    'extras'   => [
-                        'lodging_id'           => null,
-                        'lodging_is_other'     => $lodgingIsOther,
-                        'lodging_undisclosed'  => $lodgingUndisclosed,
-                        'lodging_confirmed_at' => current_time('mysql'),
-                    ],
-                    'errors' => [],
-                ];
-            }
-
-            if ($lodgingId > 0 && in_array($lodgingId, $validLodgingIds, true)) {
-                return [
-                    'provided' => true,
-                    'extras'   => [
-                        'lodging_id'           => $lodgingId,
-                        'lodging_is_other'     => false,
-                        'lodging_undisclosed'  => false,
-                        'lodging_confirmed_at' => current_time('mysql'),
-                    ],
-                    'errors' => [],
-                ];
-            }
-
-            $errors['lodging'] = $lodgingId > 0
-                ? 'Choose a valid lodging option for this event.'
-                : 'Choose a lodging option, Other, or Prefer not to disclose.';
-        }
-
-        return ['provided' => true, 'extras' => [], 'errors' => $errors];
-    }
-
-    /**
-     * @param array{provided: bool, extras: array<string,mixed>, errors: array<string,string>} $selection
-     */
-    private function lodgingSelectionKey(array $selection): string
-    {
-        if (!$selection['provided'] || !empty($selection['errors']) || empty($selection['extras'])) {
-            return '';
-        }
-
-        $extras = $selection['extras'];
-
-        if (!empty($extras['lodging_undisclosed'])) {
-            return 'undisclosed';
-        }
-
-        if (!empty($extras['lodging_is_other'])) {
-            return 'other';
-        }
-
-        $lodgingId = isset($extras['lodging_id']) ? (int) $extras['lodging_id'] : 0;
-
-        return $lodgingId > 0 ? 'lodging:' . $lodgingId : '';
-    }
-
-    /**
      * @param array{provided: bool, extras: array<string,mixed>, errors: array<string,string>} $groupSelection
      * @param array<int,array<string,mixed>> $memberEntriesById
      * @param int[] $validLodgingIds
@@ -739,19 +665,4 @@ class RsvpController extends AbstractApiController
         return false;
     }
 
-    /** @return array<string,mixed> */
-    private function clearedSelectionExtras(): array
-    {
-        return [
-            'food_option_id'        => null,
-            'beverage_option_id'    => null,
-            'dietary_notes'         => '',
-            'food_confirmed_at'     => null,
-            'beverage_confirmed_at' => null,
-            'lodging_id'            => null,
-            'lodging_is_other'      => false,
-            'lodging_undisclosed'   => false,
-            'lodging_confirmed_at'  => null,
-        ];
-    }
 }

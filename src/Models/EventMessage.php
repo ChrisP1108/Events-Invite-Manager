@@ -11,7 +11,15 @@ use EventsInviteManager\Hooks\EimChangeEvent;
 
 /**
  * Represents a message or admin reply in a conversation thread between an
- * invitation group's connection group and the admin for a specific event.
+ * invitation and the admin for a specific (parent) event.
+ *
+ * Threads are keyed by event + invitation group (`invitation_group_id`, the
+ * parent event's invitation group), so individual invitees without a
+ * connection group can message too. `connection_group_id` is still recorded
+ * when the invitation has one (0 otherwise), and messages written before
+ * schema v48 that couldn't be matched to an invitation group
+ * (`invitation_group_id` NULL) stay in their connection-group thread — see
+ * forThread() and DatabaseManager::maybeBackfillMessageInvitationGroups().
  *
  * Invitee messages are submitted via the frontend REST API; admin replies are
  * created via the admin dashboard. Both live in the same table so they can be
@@ -26,9 +34,11 @@ final class EventMessage
      * @param string  $message             Message body text.
      * @param bool    $isRead              Whether an admin has marked this message as read.
      * @param bool    $isAdminReply        True for admin-sent replies; false for invitee messages.
-     * @param string  $createdAt           MySQL DATETIME when the message was submitted.
+     * @param string  $createdAt           MySQL DATETIME when the message was submitted (UTC for rows written by this version).
      * @param ?string $connectionGroupName Connection group name (populated by listForAdmin JOIN).
      * @param ?string $eventName           Event name (populated by listForAdmin JOIN).
+     * @param ?int    $invitationGroupId   FK to eim_event_invitation_groups (the thread owner), or null for a legacy row.
+     * @param ?string $threadName          Connection group name, else the primary invitee's name (listForAdmin JOIN).
      */
     public function __construct(
         public readonly int     $id,
@@ -40,6 +50,8 @@ final class EventMessage
         public readonly string  $createdAt,
         public readonly ?string $connectionGroupName = null,
         public readonly ?string $eventName           = null,
+        public readonly ?int    $invitationGroupId   = null,
+        public readonly ?string $threadName          = null,
     ) {}
 
     // ─── Queries ─────────────────────────────────────────────────────────────
@@ -63,14 +75,20 @@ final class EventMessage
         $msgTable = DatabaseManager::eventMessagesTable();
         $evtTable = DatabaseManager::eventsTable();
         $cgTable  = DatabaseManager::inviteeConnectionGroupsTable();
+        $igTable  = DatabaseManager::invitationGroupsTable();
+        $invTable = DatabaseManager::inviteesTable();
 
         $allowedSorts = ['event_name', 'connection_group_name', 'message', 'is_read', 'created_at'];
         $sort  = in_array($sort, $allowedSorts, true) ? $sort : 'created_at';
         $order = $order === 'asc' ? 'ASC' : 'DESC';
 
+        // Who the thread is with: the connection group, or for an individual
+        // invitation (no connection group) the primary invitee.
+        $threadName = "COALESCE(cg.name, NULLIF(TRIM(CONCAT(COALESCE(inv.first_name, ''), ' ', COALESCE(inv.last_name, ''))), ''))";
+
         $sortExpr = match ($sort) {
             'event_name'            => "e.name {$order}, m.created_at DESC",
-            'connection_group_name' => "cg.name {$order}, m.created_at DESC",
+            'connection_group_name' => "thread_name {$order}, m.created_at DESC",
             default                 => "m.{$sort} {$order}, m.id DESC",
         };
 
@@ -82,16 +100,18 @@ final class EventMessage
             $like = '%' . $wpdb->esc_like($search) . '%';
             match ($field) {
                 'event'            => [$where .= ' AND e.name LIKE %s',    $args = [$like]],
-                'connection_group' => [$where .= ' AND cg.name LIKE %s',   $args = [$like]],
+                'connection_group' => [$where .= " AND {$threadName} LIKE %s", $args = [$like]],
                 'message'          => [$where .= ' AND m.message LIKE %s', $args = [$like]],
-                default            => [$where .= ' AND (e.name LIKE %s OR cg.name LIKE %s OR m.message LIKE %s)', $args = [$like, $like, $like]],
+                default            => [$where .= " AND (e.name LIKE %s OR {$threadName} LIKE %s OR m.message LIKE %s)", $args = [$like, $like, $like]],
             };
         }
 
-        $sql = "SELECT m.*, e.name AS event_name, cg.name AS connection_group_name
+        $sql = "SELECT m.*, e.name AS event_name, cg.name AS connection_group_name, {$threadName} AS thread_name
                 FROM {$msgTable} m
                 LEFT JOIN {$evtTable} e  ON e.id  = m.event_id
                 LEFT JOIN {$cgTable}  cg ON cg.id = m.connection_group_id
+                LEFT JOIN {$igTable}  ig ON ig.id = m.invitation_group_id
+                LEFT JOIN {$invTable} inv ON inv.id = ig.primary_invitee_id
                 WHERE {$where}
                 ORDER BY {$sortExpr}";
 
@@ -124,6 +144,75 @@ final class EventMessage
         );
 
         return array_map(static fn(object $r) => self::fromRow($r), $rows ?? []);
+    }
+
+    /**
+     * The conversation for one invitation: messages recorded for the parent
+     * event's invitation group, plus legacy rows (no invitation group) from
+     * the invitation's connection group thread. Oldest first.
+     *
+     * The invitation group is always resolved server-side from the
+     * confirmation code (or by an admin), so one invitation can't read
+     * another's thread.
+     *
+     * @param int $eventId           Parent (root) event ID.
+     * @param int $invitationGroupId That event's invitation group ID.
+     * @param int $connectionGroupId The invitation's connection group, or 0 when it has none.
+     * @return self[]
+     */
+    public static function forThread(int $eventId, int $invitationGroupId, int $connectionGroupId = 0): array
+    {
+        global $wpdb;
+
+        $table = DatabaseManager::eventMessagesTable();
+        $rows  = $wpdb->get_results($wpdb->prepare(
+            "SELECT * FROM {$table}
+             WHERE event_id = %d
+               AND (invitation_group_id = %d
+                    OR (invitation_group_id IS NULL AND %d > 0 AND connection_group_id = %d))
+             ORDER BY created_at ASC, id ASC", // phpcs:ignore
+            $eventId,
+            $invitationGroupId,
+            $connectionGroupId,
+            $connectionGroupId
+        ));
+
+        return array_map(static fn(object $r) => self::fromRow($r), $rows ?? []);
+    }
+
+    /**
+     * Per-thread invitee-message counts for an event: one row per invitation
+     * group, plus one per legacy connection-group thread (rows without an
+     * invitation group). Admin replies are excluded from the counts.
+     *
+     * @param int $eventId
+     * @return array<int, array{invitation_group_id: ?int, connection_group_id: int, total: int, unread: int, last_at: string}>
+     */
+    public static function threadSummaryForEvent(int $eventId): array
+    {
+        global $wpdb;
+
+        $table = DatabaseManager::eventMessagesTable();
+        $rows  = $wpdb->get_results($wpdb->prepare(
+            "SELECT invitation_group_id,
+                    MAX(connection_group_id)                                              AS connection_group_id,
+                    SUM(CASE WHEN is_admin_reply = 0 THEN 1 ELSE 0 END)                  AS total,
+                    SUM(CASE WHEN is_admin_reply = 0 AND is_read = 0 THEN 1 ELSE 0 END) AS unread,
+                    MAX(created_at)                                                       AS last_at
+             FROM {$table}
+             WHERE event_id = %d
+             GROUP BY invitation_group_id, CASE WHEN invitation_group_id IS NULL THEN connection_group_id ELSE 0 END
+             ORDER BY last_at DESC", // phpcs:ignore
+            $eventId
+        ));
+
+        return array_map(static fn(object $r): array => [
+            'invitation_group_id' => $r->invitation_group_id !== null ? (int) $r->invitation_group_id : null,
+            'connection_group_id' => (int) $r->connection_group_id,
+            'total'               => (int) $r->total,
+            'unread'              => (int) $r->unread,
+            'last_at'             => (string) $r->last_at,
+        ], $rows ?? []);
     }
 
     /**
@@ -178,20 +267,14 @@ final class EventMessage
     /**
      * Inserts a new invitee message and returns its ID, or false on failure.
      */
-    public static function create(int $eventId, int $groupId, string $message): int|false
+    public static function create(int $eventId, int $groupId, string $message, ?int $invitationGroupId = null): int|false
     {
         global $wpdb;
 
         $result = $wpdb->insert(
             DatabaseManager::eventMessagesTable(),
-            [
-                'event_id'            => $eventId,
-                'connection_group_id' => $groupId,
-                'message'             => $message,
-                'is_read'             => 0,
-                'is_admin_reply'      => 0,
-            ],
-            ['%d', '%d', '%s', '%d', '%d']
+            self::insertRow($eventId, $groupId, $message, false, $invitationGroupId),
+            self::insertFormats($invitationGroupId)
         );
 
         $id = $result ? (int) $wpdb->insert_id : false;
@@ -206,20 +289,14 @@ final class EventMessage
      *
      * Admin replies are always inserted with is_read=1 since the admin wrote them.
      */
-    public static function createAdminReply(int $eventId, int $groupId, string $message): int|false
+    public static function createAdminReply(int $eventId, int $groupId, string $message, ?int $invitationGroupId = null): int|false
     {
         global $wpdb;
 
         $result = $wpdb->insert(
             DatabaseManager::eventMessagesTable(),
-            [
-                'event_id'            => $eventId,
-                'connection_group_id' => $groupId,
-                'message'             => $message,
-                'is_read'             => 1,
-                'is_admin_reply'      => 1,
-            ],
-            ['%d', '%d', '%s', '%d', '%d']
+            self::insertRow($eventId, $groupId, $message, true, $invitationGroupId),
+            self::insertFormats($invitationGroupId)
         );
 
         $id = $result ? (int) $wpdb->insert_id : false;
@@ -235,9 +312,23 @@ final class EventMessage
      * Called automatically when an admin posts a reply, signalling they have
      * read all outstanding messages before responding.
      */
-    public static function markThreadRead(int $eventId, int $groupId): void
+    public static function markThreadRead(int $eventId, int $groupId, ?int $invitationGroupId = null): void
     {
         global $wpdb;
+
+        if ($invitationGroupId !== null && $invitationGroupId > 0) {
+            $table = DatabaseManager::eventMessagesTable();
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$table} SET is_read = 1
+                 WHERE event_id = %d AND is_admin_reply = 0
+                   AND (invitation_group_id = %d OR (invitation_group_id IS NULL AND %d > 0 AND connection_group_id = %d))", // phpcs:ignore
+                $eventId,
+                $invitationGroupId,
+                $groupId,
+                $groupId
+            ));
+            return;
+        }
 
         $wpdb->update(
             DatabaseManager::eventMessagesTable(),
@@ -313,6 +404,42 @@ final class EventMessage
             createdAt:           (string) ($row->created_at    ?? ''),
             connectionGroupName: isset($row->connection_group_name) ? (string) $row->connection_group_name : null,
             eventName:           isset($row->event_name)            ? (string) $row->event_name            : null,
+            invitationGroupId:   isset($row->invitation_group_id) && $row->invitation_group_id !== null ? (int) $row->invitation_group_id : null,
+            threadName:          isset($row->thread_name)           ? (string) $row->thread_name           : null,
         );
+    }
+
+    /** @return array<string, int|string> */
+    private static function insertRow(int $eventId, int $groupId, string $message, bool $isAdmin, ?int $invitationGroupId): array
+    {
+        $row = [
+            'event_id'            => $eventId,
+            'connection_group_id' => max(0, $groupId),
+            'message'             => $message,
+            'is_read'             => $isAdmin ? 1 : 0,
+            'is_admin_reply'      => $isAdmin ? 1 : 0,
+            // Explicit UTC: the column default (CURRENT_TIMESTAMP) follows the
+            // database server's time zone, but the admin and guest views read
+            // created_at as UTC.
+            'created_at'          => current_time('mysql', true),
+        ];
+
+        if ($invitationGroupId !== null && $invitationGroupId > 0) {
+            $row['invitation_group_id'] = $invitationGroupId;
+        }
+
+        return $row;
+    }
+
+    /** @return string[] */
+    private static function insertFormats(?int $invitationGroupId): array
+    {
+        $formats = ['%d', '%d', '%s', '%d', '%d', '%s'];
+
+        if ($invitationGroupId !== null && $invitationGroupId > 0) {
+            $formats[] = '%d';
+        }
+
+        return $formats;
     }
 }

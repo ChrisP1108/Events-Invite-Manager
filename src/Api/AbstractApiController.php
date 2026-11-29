@@ -16,12 +16,21 @@ use EventsInviteManager\Models\Location;
 use EventsInviteManager\Models\MenuItem;
 use EventsInviteManager\Models\Newsletter;
 use EventsInviteManager\Models\QrCode;
+use EventsInviteManager\Models\RsvpArrival;
+use EventsInviteManager\Services\RsvpBundle;
+use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpFlowResolver;
 use EventsInviteManager\Services\RsvpFlowResult;
 use WP_REST_Response;
 
 abstract class AbstractApiController
 {
+    /** Length limits shared by the API and the theme's guest forms (exposed in GET /rsvp-bundle). */
+    public const DIETARY_NOTES_MAX = 500;   // eim_event_invitation_group_members.dietary_notes is VARCHAR(500)
+    public const RSVP_NOTES_MAX    = 2000;
+    public const LODGING_NOTES_MAX = 500;
+    public const MESSAGE_MAX       = 5000;
+
     protected RsvpFlowResolver $resolver;
 
     public function __construct(?RsvpFlowResolver $resolver = null)
@@ -166,8 +175,11 @@ abstract class AbstractApiController
         $foodById     = $this->menuOptionMap($foodOptions);
         $beverageById = $this->menuOptionMap($bevOptions);
         $lodgingById  = $this->lodgingOptionMap($lodging);
+        // Arrival is stored once per person on the parent invitation (empty for child groups).
+        $arrivals     = RsvpArrival::forGroup($result->group->id);
+        $timezone     = $event->timezone;
 
-        $members = array_map(function (Invitee $member) use ($foodById, $beverageById, $lodgingById): array {
+        $members = array_map(function (Invitee $member) use ($foodById, $beverageById, $lodgingById, $arrivals, $timezone): array {
             $isAttending = $member->rsvpStatus === InvitationGroup::RSVP_ATTENDING;
             $fullName    = trim($member->firstName . ' ' . $member->lastName);
 
@@ -192,6 +204,7 @@ abstract class AbstractApiController
                 'dietary_notes'         => $isAttending ? $member->dietaryNotes : '',
                 'lodging'               => $isAttending ? $this->lodgingSelectionPayload($member, $lodgingById) : null,
                 'lodging_confirmed_at'  => $member->lodgingConfirmedAt,
+                'arrival'               => RsvpArrival::payload($arrivals[$member->id] ?? null, $timezone),
             ] + $this->inviteeImagePayload($member);
         }, $result->members);
 
@@ -484,8 +497,10 @@ abstract class AbstractApiController
      * Pass false from the dashboard to include every invited event — pending,
      * declined, or incomplete — so the frontend can show all invitations.
      *
-     * When $requireCompleteFlow is true, only events where the RSVP flow is fully
-     * complete (next_action === dashboard_redirect) are included.
+     * When $requireCompleteFlow is true, only events whose flow allows guest
+     * content are included (eventFlowAllowsGuestContent(): complete with someone
+     * attending, or — when the eim_guest_content_requires_attendance filter is
+     * false — complete even if everyone declined).
      *
      * @return array<int,array{group:InvitationGroup,event:Event,code:string,flow:RsvpFlowResult}>
      */
@@ -523,7 +538,7 @@ abstract class AbstractApiController
                 continue;
             }
 
-            if ($requireAttendingMembers && !$this->hasAttendingMembers($flow->members)) {
+            if ($requireAttendingMembers && $this->guestContentRequiresAttendance() && !$this->hasAttendingMembers($flow->members)) {
                 continue;
             }
 
@@ -531,7 +546,7 @@ abstract class AbstractApiController
                 continue;
             }
 
-            if ($requireCompleteFlow && $flow->nextAction !== RsvpFlowResult::ACTION_DASHBOARD_REDIRECT) {
+            if ($requireCompleteFlow && !$this->eventFlowAllowsGuestContent($flow)) {
                 continue;
             }
 
@@ -608,5 +623,179 @@ abstract class AbstractApiController
         }
 
         return false;
+    }
+
+    // ── Invitation (event family) completion ─────────────────────────────────
+
+    /**
+     * Summary of the whole invitation's completion (RsvpBundle), added to the
+     * single-event responses so every caller sees the same rule.
+     *
+     * @return array<string,mixed>|null Null when the code doesn't resolve.
+     */
+    protected function bundleSummaryPayload(string $code, ?RsvpBundle $bundle = null): ?array
+    {
+        $bundle ??= (new RsvpBundleResolver($this->resolver))->resolve($code);
+
+        if ($bundle === null) {
+            return null;
+        }
+
+        return [
+            'is_complete'          => $bundle->isComplete(),
+            'next_action'          => $bundle->nextAction(),
+            'event_ids'            => array_map(static fn(array $e): int => $e['event']->id, $bundle->entries),
+            'incomplete_event_ids' => array_map(static fn(array $m): int => $m['event_id'], $bundle->missing()),
+            'dashboard_url'        => $bundle->dashboardUrl(),
+            'rsvp_url'             => $this->buildRsvpEditUrl($bundle->rootEvent, $code),
+        ];
+    }
+
+    /**
+     * The completion gate shared by /dashboard, /newsletters and /registry:
+     * the whole invitation (parent and every child event) must be complete.
+     * Returns the 403 response when it isn't, or null to continue.
+     */
+    protected function incompleteInvitationResponse(string $code, string $what): ?WP_REST_Response
+    {
+        $bundle = (new RsvpBundleResolver($this->resolver))->resolve($code);
+
+        if ($bundle !== null && $bundle->isComplete()) {
+            return null;
+        }
+
+        return new WP_REST_Response([
+            'success'     => false,
+            'message'     => sprintf('Please complete the RSVP flow before %s.', $what),
+            'next_action' => $bundle?->nextAction() ?? RsvpFlowResult::ACTION_INVALID_CODE,
+            'bundle'      => $bundle !== null ? $this->bundleSummaryPayload($code, $bundle) : null,
+        ], 403);
+    }
+
+    /**
+     * Whether newsletters and the registry are shown only to invitations with
+     * someone attending. The plugin default (true) keeps the original rule; a
+     * site can open them to every completed invitation, including ones that
+     * declined everything, with:
+     *
+     *     add_filter('eim_guest_content_requires_attendance', '__return_false');
+     *
+     * Either way the invitation must be complete, authorised for the event,
+     * and only published content is returned.
+     */
+    protected function guestContentRequiresAttendance(): bool
+    {
+        return (bool) apply_filters('eim_guest_content_requires_attendance', true);
+    }
+
+    /** Whether one event's flow state allows its newsletters and registry to be shown. */
+    protected function eventFlowAllowsGuestContent(RsvpFlowResult $flow): bool
+    {
+        if ($flow->nextAction === RsvpFlowResult::ACTION_DASHBOARD_REDIRECT) {
+            return true;
+        }
+
+        return !$this->guestContentRequiresAttendance() && $flow->isComplete();
+    }
+
+    // ── Shared RSVP selection helpers (used by /register and /rsvp-bundle) ──
+
+    /**
+     * @param array<string,mixed> $source
+     * @param int[]               $validLodgingIds
+     * @return array{provided: bool, extras: array<string,mixed>, errors: array<string,string>}
+     */
+    protected function parseLodgingSelection(array $source, array $validLodgingIds): array
+    {
+        $provided = array_key_exists('lodging_id', $source)
+            || array_key_exists('lodging_is_other', $source)
+            || array_key_exists('lodging_undisclosed', $source);
+
+        if (!$provided) {
+            return ['provided' => false, 'extras' => [], 'errors' => []];
+        }
+
+        $lodgingIsOther     = $this->toBool($source['lodging_is_other'] ?? false);
+        $lodgingUndisclosed = $this->toBool($source['lodging_undisclosed'] ?? false);
+        $lodgingId          = array_key_exists('lodging_id', $source) ? (int) $source['lodging_id'] : 0;
+        $errors             = [];
+
+        if ($lodgingIsOther && $lodgingUndisclosed) {
+            $errors['lodging'] = 'Choose either Other or Prefer not to disclose, not both.';
+        }
+
+        if (empty($errors)) {
+            if ($lodgingIsOther || $lodgingUndisclosed) {
+                return [
+                    'provided' => true,
+                    'extras'   => [
+                        'lodging_id'           => null,
+                        'lodging_is_other'     => $lodgingIsOther,
+                        'lodging_undisclosed'  => $lodgingUndisclosed,
+                        'lodging_confirmed_at' => current_time('mysql'),
+                    ],
+                    'errors' => [],
+                ];
+            }
+
+            if ($lodgingId > 0 && in_array($lodgingId, $validLodgingIds, true)) {
+                return [
+                    'provided' => true,
+                    'extras'   => [
+                        'lodging_id'           => $lodgingId,
+                        'lodging_is_other'     => false,
+                        'lodging_undisclosed'  => false,
+                        'lodging_confirmed_at' => current_time('mysql'),
+                    ],
+                    'errors' => [],
+                ];
+            }
+
+            $errors['lodging'] = $lodgingId > 0
+                ? 'Choose a valid lodging option for this event.'
+                : 'Choose a lodging option, Other, or Prefer not to disclose.';
+        }
+
+        return ['provided' => true, 'extras' => [], 'errors' => $errors];
+    }
+
+    /**
+     * @param array{provided: bool, extras: array<string,mixed>, errors: array<string,string>} $selection
+     */
+    protected function lodgingSelectionKey(array $selection): string
+    {
+        if (!$selection['provided'] || !empty($selection['errors']) || empty($selection['extras'])) {
+            return '';
+        }
+
+        $extras = $selection['extras'];
+
+        if (!empty($extras['lodging_undisclosed'])) {
+            return 'undisclosed';
+        }
+
+        if (!empty($extras['lodging_is_other'])) {
+            return 'other';
+        }
+
+        $lodgingId = isset($extras['lodging_id']) ? (int) $extras['lodging_id'] : 0;
+
+        return $lodgingId > 0 ? 'lodging:' . $lodgingId : '';
+    }
+
+    /** @return array<string,mixed> */
+    protected function clearedSelectionExtras(): array
+    {
+        return [
+            'food_option_id'        => null,
+            'beverage_option_id'    => null,
+            'dietary_notes'         => '',
+            'food_confirmed_at'     => null,
+            'beverage_confirmed_at' => null,
+            'lodging_id'            => null,
+            'lodging_is_other'      => false,
+            'lodging_undisclosed'   => false,
+            'lodging_confirmed_at'  => null,
+        ];
     }
 }

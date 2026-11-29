@@ -2825,6 +2825,10 @@
         #currentEventId;
         /** @type {number} */
         #currentGroupId;
+        /** @type {number} Invitation group owning the thread (0 for a legacy connection-group thread). */
+        #currentInvitationGroupId = 0;
+        /** @type {string} */
+        #currentThreadKey = '';
         /** @type {boolean} */
         #unreadOnly = false;
 
@@ -2843,8 +2847,10 @@
             this.#tbody.addEventListener('click', (e) => {
                 const btn = e.target.closest('.eim-messages-open');
                 if (btn) {
+                    this.#currentInvitationGroupId = Number(btn.dataset.invitationGroupId || 0);
+                    this.#currentThreadKey         = btn.dataset.threadKey || `cg-${btn.dataset.groupId}`;
                     this.#openModal(
-                        Number(btn.dataset.groupId),
+                        Number(btn.dataset.groupId || 0),
                         btn.dataset.groupName || '',
                         btn.dataset.unreadOnly === '1',
                     );
@@ -2885,6 +2891,7 @@
                 url.searchParams.set('nonce',    config.event?.getMessagesNonce || '');
                 url.searchParams.set('event_id', String(this.#currentEventId));
                 url.searchParams.set('group_id', String(groupId));
+                url.searchParams.set('invitation_group_id', String(this.#currentInvitationGroupId));
 
                 const { success, data } = await fetch(url, { credentials: 'same-origin' }).then(r => r.json());
 
@@ -3040,6 +3047,7 @@
                 body.append('nonce',    config.event?.replyNonce || '');
                 body.append('event_id', String(this.#currentEventId));
                 body.append('group_id', String(this.#currentGroupId));
+                body.append('invitation_group_id', String(this.#currentInvitationGroupId));
                 body.append('message',  text);
 
                 const { success, data } = await fetch(ajaxurl, {
@@ -3126,6 +3134,7 @@
                 url.searchParams.set('nonce',    config.event?.getMessagesNonce || '');
                 url.searchParams.set('event_id', String(this.#currentEventId));
                 url.searchParams.set('group_id', String(this.#currentGroupId));
+                url.searchParams.set('invitation_group_id', String(this.#currentInvitationGroupId));
 
                 const { success, data } = await fetch(url, { credentials: 'same-origin' }).then(r => r.json());
                 if (!success) return;
@@ -3135,7 +3144,8 @@
                 const total  = msgs.length;
                 const unread = msgs.filter(m => !m.is_read).length;
 
-                const row = this.#tbody?.querySelector(`tr[data-group-id="${this.#currentGroupId}"]`);
+                const row = this.#tbody?.querySelector(`tr[data-thread-key="${CSS.escape(this.#currentThreadKey)}"]`)
+                    ?? this.#tbody?.querySelector(`tr[data-group-id="${this.#currentGroupId}"]`);
                 if (!row) return;
 
                 const cells = row.querySelectorAll('td');
@@ -3155,6 +3165,8 @@
                             btn.className = 'button button-small eim-messages-open';
                             btn.style.cssText = 'background:#d63638;border-color:#b32d2e;color:#fff;';
                             btn.dataset.groupId    = String(this.#currentGroupId);
+                            btn.dataset.invitationGroupId = String(this.#currentInvitationGroupId);
+                            btn.dataset.threadKey  = this.#currentThreadKey;
                             btn.dataset.groupName  = row.dataset.groupName || '';
                             btn.dataset.unreadOnly = '1';
                             unreadCell.innerHTML   = '';

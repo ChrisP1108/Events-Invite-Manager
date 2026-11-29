@@ -21,6 +21,7 @@ use EventsInviteManager\Models\Invitee;
 use EventsInviteManager\Models\Location;
 use EventsInviteManager\Models\QrCode;
 use EventsInviteManager\Models\RequestedInviteeAddOn;
+use EventsInviteManager\Models\RsvpArrival;
 use EventsInviteManager\Services\ChildEventInvitationSync;
 use EventsInviteManager\Services\QrCodeService;
 
@@ -1587,6 +1588,7 @@ final class EventsPage extends AbstractAdminPage
             'First Name', 'Last Name', 'Email', 'Phone',
             'RSVP Status', 'Registered At',
             'Food Selection', 'Beverage Selection', 'Dietary Notes', 'Lodging Selection',
+            'Anticipated Arrival', 'Arrival Date', 'Arrival Time', 'Arrival Time Zone',
         ]);
         foreach ($groups as [$group, $qrCode, $members]) {
             foreach ($members as $member) {
@@ -1608,6 +1610,7 @@ final class EventsPage extends AbstractAdminPage
                     $member->beverageOptionId ? ($bevById[$member->beverageOptionId] ?? $member->beverageOptionId) : '',
                     $member->dietaryNotes ?? '',
                     $this->lodgingLabelForMember($member, $lodgingById),
+                    ...$this->arrivalCsvColumns($group, $member->id),
                 ]);
             }
         }
@@ -1713,6 +1716,7 @@ final class EventsPage extends AbstractAdminPage
                     'dietary_notes'    => $m->dietaryNotes,
                     'lodging_selection'=> $this->lodgingLabelForMember($m, $lodgingById) ?: null,
                     'lodging_confirmed_at' => $m->lodgingConfirmedAt,
+                    'arrival'          => RsvpArrival::payload($this->arrivalFor($group, $m->id), ''),
                 ];
             }, $members);
 
@@ -1875,14 +1879,62 @@ final class EventsPage extends AbstractAdminPage
             }
         }
 
+        $qrByGroup = [];
+        foreach ($groups as [$g, $qr, $_m]) {
+            $qrByGroup[$g->id] = $qr?->confirmationCode ?? '';
+        }
+
         $allMessages = [];
         foreach ($rawMsgs as $row) {
-            $cgId   = (int) $row['connection_group_id'];
-            $lookup = $cgToGroup[$cgId] ?? ['group_id' => $cgId, 'confirmation_code' => ''];
+            // v48+ messages name their invitation group directly; older ones
+            // are matched through the connection group.
+            $igId = isset($row['invitation_group_id']) ? (int) $row['invitation_group_id'] : 0;
+            if ($igId > 0 && isset($qrByGroup[$igId])) {
+                $lookup = ['group_id' => $igId, 'confirmation_code' => $qrByGroup[$igId]];
+            } else {
+                $cgId   = (int) $row['connection_group_id'];
+                $lookup = $cgToGroup[$cgId] ?? ['group_id' => $cgId, 'confirmation_code' => ''];
+            }
             $allMessages[] = array_merge($row, $lookup);
         }
 
         return [$groups, $foodById, $bevById, $lodgingById, $purchaseMap, $gifts, $allMessages];
+    }
+
+    /** @var array<int, array<int, RsvpArrival>> Arrivals by root invitation group, then invitee. */
+    private array $arrivalCache = [];
+
+    /**
+     * A member's anticipated arrival. Arrival is stored once per person on the
+     * parent invitation, so a child event's inherited group reads its parent's.
+     */
+    private function arrivalFor(InvitationGroup $group, int $inviteeId): ?RsvpArrival
+    {
+        $rootGroupId = $group->inheritedFromGroupId ?? $group->id;
+
+        $this->arrivalCache[$rootGroupId] ??= RsvpArrival::forGroup($rootGroupId);
+
+        return $this->arrivalCache[$rootGroupId][$inviteeId] ?? null;
+    }
+
+    /** "Fri, Jun 11, 2027 at 3:30 PM (America/Denver)", "Not sure yet", or '' when not answered. */
+    private function arrivalLabelFor(InvitationGroup $group, int $inviteeId): string
+    {
+        return $this->arrivalFor($group, $inviteeId)?->label() ?? '';
+    }
+
+    /** @return string[] Anticipated Arrival, Arrival Date, Arrival Time, Arrival Time Zone. */
+    private function arrivalCsvColumns(InvitationGroup $group, int $inviteeId): array
+    {
+        $arrival = $this->arrivalFor($group, $inviteeId);
+
+        if ($arrival === null) {
+            return ['', '', '', ''];
+        }
+
+        $value = RsvpArrival::payload($arrival, '');
+
+        return [$arrival->label(), $value['date'] ?? '', $value['time'] ?? '', $value['timezone']];
     }
 
     /** Returns a human-readable lodging label for a member's current selection. */
@@ -2054,7 +2106,7 @@ final class EventsPage extends AbstractAdminPage
     /**
      * AJAX: returns messages for a specific connection group and event.
      *
-     * Expected GET params: nonce, event_id, group_id.
+     * Expected GET params: nonce, event_id, and invitation_group_id and/or group_id.
      * Returns JSON: { success: true, data: { messages: [{id, message, is_read, created_at}] } }
      */
     public function handleAjaxGetGroupMessages(): void
@@ -2065,14 +2117,19 @@ final class EventsPage extends AbstractAdminPage
             wp_send_json_error('Insufficient permissions.', 403);
         }
 
-        $eventId = (int) ($_GET['event_id'] ?? 0);
-        $groupId = (int) ($_GET['group_id'] ?? 0);
+        $eventId           = (int) ($_GET['event_id'] ?? 0);
+        $groupId           = (int) ($_GET['group_id'] ?? 0);
+        $invitationGroupId = (int) ($_GET['invitation_group_id'] ?? 0);
 
-        if (!$eventId || !$groupId) {
+        // Invitation-group threads (v48+) work with or without a connection
+        // group; group_id alone still opens a legacy connection-group thread.
+        if (!$eventId || (!$groupId && !$invitationGroupId)) {
             wp_send_json_error('Missing parameters.');
         }
 
-        $messages = EventMessage::forEventGroup($eventId, $groupId);
+        $messages = $invitationGroupId > 0
+            ? EventMessage::forThread($eventId, $invitationGroupId, $groupId)
+            : EventMessage::forEventGroup($eventId, $groupId);
 
         wp_send_json_success([
             'messages' => array_map(static fn(EventMessage $m) => [
@@ -2140,7 +2197,9 @@ final class EventsPage extends AbstractAdminPage
      * Marks all existing invitee messages in the thread as read, inserts the reply,
      * and returns the updated thread so the UI can refresh in place.
      *
-     * Expected POST params: nonce, event_id, group_id, message.
+     * Expected POST params: nonce, event_id, message, and invitation_group_id
+     * (an invitation's thread, with or without a connection group) or
+     * group_id alone (a legacy connection-group thread).
      * Returns JSON: { success: true, data: { reply_id, messages: [{id, message, is_read, is_admin_reply, created_at}] } }
      */
     public function handleAjaxReplyToMessage(): void
@@ -2151,23 +2210,37 @@ final class EventsPage extends AbstractAdminPage
             wp_send_json_error('Insufficient permissions.', 403);
         }
 
-        $eventId = (int) ($_POST['event_id'] ?? 0);
-        $groupId = (int) ($_POST['group_id'] ?? 0);
-        $message = sanitize_textarea_field(wp_unslash($_POST['message'] ?? ''));
+        $eventId           = (int) ($_POST['event_id'] ?? 0);
+        $groupId           = (int) ($_POST['group_id'] ?? 0);
+        $invitationGroupId = (int) ($_POST['invitation_group_id'] ?? 0);
+        $message           = sanitize_textarea_field(wp_unslash($_POST['message'] ?? ''));
 
-        if (!$eventId || !$groupId || $message === '') {
+        if (!$eventId || (!$groupId && !$invitationGroupId) || $message === '') {
             wp_send_json_error('Missing required fields.');
         }
 
-        // Auto-mark all invitee messages in this thread as read before replying.
-        EventMessage::markThreadRead($eventId, $groupId);
+        // The thread must belong to this event.
+        $invitationGroup = $invitationGroupId > 0 ? InvitationGroup::find($invitationGroupId) : null;
+        if ($invitationGroupId > 0 && ($invitationGroup === null || $invitationGroup->eventId !== $eventId)) {
+            wp_send_json_error('This conversation does not belong to this event.');
+        }
 
-        $replyId = EventMessage::createAdminReply($eventId, $groupId, $message);
+        if ($invitationGroup !== null) {
+            // Record the connection group when the invitation has one.
+            $groupId = ConnectionGroup::forInvitationGroup($invitationGroup)?->id ?? $groupId;
+        }
+
+        // Auto-mark all invitee messages in this thread as read before replying.
+        EventMessage::markThreadRead($eventId, $groupId, $invitationGroup?->id);
+
+        $replyId = EventMessage::createAdminReply($eventId, $groupId, $message, $invitationGroup?->id);
         if ($replyId === false) {
             wp_send_json_error('Failed to save reply. Please try again.');
         }
 
-        $thread = EventMessage::forEventGroup($eventId, $groupId);
+        $thread = $invitationGroup !== null
+            ? EventMessage::forThread($eventId, $invitationGroup->id, $groupId)
+            : EventMessage::forEventGroup($eventId, $groupId);
 
         wp_send_json_success([
             'reply_id' => $replyId,
@@ -3982,6 +4055,7 @@ final class EventsPage extends AbstractAdminPage
         string $lodgingLabel = '',
         ?string $lodgingConfirmedAt = null,
         string $lodgingNotes = '',
+        string $arrivalLabel = '',
     ): array {
         $fullName = $member->fullName();
 
@@ -4003,6 +4077,7 @@ final class EventsPage extends AbstractAdminPage
                     ['label' => 'Food',          'value' => $foodLabel ?: ''],
                     ['label' => 'Beverage',      'value' => $beverageLabel ?: ''],
                     ['label' => 'Dietary Notes', 'value' => $member->dietaryNotes],
+                    ['label' => 'Anticipated Arrival', 'value' => $arrivalLabel],
                 ],
             ],
         ];
@@ -4135,6 +4210,7 @@ final class EventsPage extends AbstractAdminPage
                 }
                 $rows[] = ['label' => 'Dietary Notes', 'value' => $m->dietaryNotes];
             }
+            $rows[] = ['label' => 'Anticipated Arrival', 'value' => $this->arrivalLabelFor($group, $m->id)];
             $rows[] = ['label' => 'Email',   'value' => $m->email];
             $rows[] = ['label' => 'Phone',   'value' => $m->phone];
             $rows[] = ['label' => 'Address', 'value' => $m->formattedAddress()];
@@ -4555,7 +4631,8 @@ final class EventsPage extends AbstractAdminPage
                             <?php
                             $foodLabel      = $this->menuSelectionLabel($member->foodOptionId, $rsvpOptionMap);
                             $bevLabel       = $this->menuSelectionLabel($member->beverageOptionId, $rsvpOptionMap);
-                            $detailsPayload = $this->memberDetailsPayload($member, $foodLabel ?: null, $bevLabel ?: null, $groupLodgingLabel, $groupLodgingConfirmedAt, $group->lodgingNotes);
+                            $arrivalLabel   = $this->arrivalLabelFor($group, $member->id);
+                            $detailsPayload = $this->memberDetailsPayload($member, $foodLabel ?: null, $bevLabel ?: null, $groupLodgingLabel, $groupLodgingConfirmedAt, $group->lodgingNotes, $arrivalLabel);
                             ?>
                             <span class="eim-group-member-tag<?= $isPrimary ? ' eim-group-member-primary' : ''; ?>">
                                 <span class="eim-member-dropdown">
@@ -4596,12 +4673,13 @@ final class EventsPage extends AbstractAdminPage
                                         <?php endif; ?>
                                     </div>
                                 </span>
-                                <?php if ($foodLabel || $bevLabel || $member->dietaryNotes): ?>
+                                <?php if ($foodLabel || $bevLabel || $member->dietaryNotes || $arrivalLabel !== ''): ?>
                                 <span style="display:block;font-size:10px;color:#666;line-height:1.5;padding:1px 2px 2px;">
                                     <?php if ($foodLabel): ?><span>Food: <?= esc_html($foodLabel); ?></span><?php endif; ?>
                                     <?php if ($foodLabel && $bevLabel): ?> &middot; <?php endif; ?>
                                     <?php if ($bevLabel): ?><span>Drink: <?= esc_html($bevLabel); ?></span><?php endif; ?>
                                     <?php if ($member->dietaryNotes): ?><span style="display:block;font-style:italic;"><?= esc_html($member->dietaryNotes); ?></span><?php endif; ?>
+                                    <?php if ($arrivalLabel !== ''): ?><span style="display:block;">Arrives: <?= esc_html($arrivalLabel); ?></span><?php endif; ?>
                                 </span>
                                 <?php endif; ?>
                                 <?php if (!$isChild): ?>
@@ -4832,31 +4910,66 @@ final class EventsPage extends AbstractAdminPage
      */
     private function renderEventMessagesSection(Event $event): void
     {
-        $summary  = EventMessage::summaryForEvent($event->id);
-        $groupIds = array_keys($summary);
+        // One row per conversation: an invitation's thread (with or without a
+        // connection group), or a legacy connection-group thread from before v48.
+        $threads = EventMessage::threadSummaryForEvent($event->id);
+        $rows    = [];
+        $cgIds   = [];
 
-        // Load connection groups that have messages for this event.
-        $groups = [];
-        if (!empty($groupIds)) {
-            $groups = ConnectionGroup::findMany($groupIds);
+        foreach ($threads as $thread) {
+            $invitationGroup = $thread['invitation_group_id'] !== null ? InvitationGroup::find($thread['invitation_group_id']) : null;
+            $connection      = $thread['connection_group_id'] > 0 ? ConnectionGroup::find($thread['connection_group_id']) : null;
+            $members         = $invitationGroup?->getMembers() ?? $connection?->getMembers() ?? [];
+
+            if ($invitationGroup !== null && $connection === null) {
+                $connection = ConnectionGroup::forInvitationGroup($invitationGroup);
+            }
+
+            $primary = null;
+            foreach ($members as $m) {
+                if ($invitationGroup !== null && $m->id === $invitationGroup->primaryInviteeId) {
+                    $primary = $m;
+                }
+            }
+
+            $name = $connection?->name ?? ($primary ?? ($members[0] ?? null))?->fullName() ?? 'Unknown invitation';
+
+            if ($connection !== null) {
+                $cgIds[] = $connection->id;
+            }
+
+            $rows[] = [
+                'key'                 => ($thread['invitation_group_id'] !== null ? 'ig-' . $thread['invitation_group_id'] : 'cg-' . $thread['connection_group_id']),
+                'invitation_group_id' => $thread['invitation_group_id'] ?? 0,
+                'connection_group_id' => $connection?->id ?? $thread['connection_group_id'],
+                'connection'          => $connection,
+                'name'                => $name,
+                'is_individual'       => $connection === null,
+                'members'             => $members,
+                'total'               => $thread['total'],
+                'unread'              => $thread['unread'],
+            ];
         }
 
-        // Batch-load categories for all groups.
-        $catsByGroup = empty($groupIds) ? [] : Category::forEntities('connection_group', $groupIds);
+        // Batch-load categories for all connection groups.
+        $catsByGroup = empty($cgIds) ? [] : Category::forEntities('connection_group', array_values(array_unique($cgIds)));
         ?>
         <h2 style="margin-top:20px;">Messages</h2>
         <p class="description" style="margin-bottom:12px;">
-            Messages sent by invitation groups about this event. Use the counts to open a popup and review, mark as read, or delete individual messages.
+            Conversations with each invitation about this event and its child events — couples and families as well as individual invitees. Use the counts to open a conversation, reply, mark messages as read, or delete them.
         </p>
+        <?php if ($event->parentEventId !== null): ?>
+            <p class="description">Guest messages for child events are kept with the parent event's conversations.</p>
+        <?php endif; ?>
 
-        <?php if (empty($groups)): ?>
+        <?php if (empty($rows)): ?>
             <p style="color:#999;margin-top:8px;">No messages have been received for this event yet.</p>
         <?php else: ?>
             <div style="margin-bottom:8px;">
                 <input type="search"
                        id="eim-messages-filter"
                        class="regular-text"
-                       placeholder="Filter by group name…"
+                       placeholder="Filter by name…"
                        style="max-width:280px;">
             </div>
             <table id="eim-messages-table" class="wp-list-table widefat fixed striped">
@@ -4870,22 +4983,27 @@ final class EventsPage extends AbstractAdminPage
                     </tr>
                 </thead>
                 <tbody id="eim-messages-tbody">
-                    <?php foreach ($groups as $group):
-                        $counts     = $summary[$group->id] ?? ['total' => 0, 'unread' => 0];
-                        $total      = $counts['total'];
-                        $unread     = $counts['unread'];
-                        $members    = $group->getMembers();
-                        $memberList = implode(', ', array_map(static fn($m) => esc_html($m->fullName()), $members));
-                        $cats       = $catsByGroup[$group->id] ?? [];
-                        $cgUrl      = AdminMenu::tabUrl(AdminMenu::TAB_CONNECTION_GROUPS, ['action' => 'edit', 'id' => $group->id]);
+                    <?php foreach ($rows as $row):
+                        $memberList = implode(', ', array_map(static fn($m) => $m->fullName(), $row['members']));
+                        $cats       = $row['connection'] !== null ? ($catsByGroup[$row['connection']->id] ?? []) : [];
+                        $dataAttrs  = sprintf(
+                            'data-thread-key="%s" data-group-id="%s" data-invitation-group-id="%s" data-group-name="%s"',
+                            esc_attr($row['key']),
+                            esc_attr((string) $row['connection_group_id']),
+                            esc_attr((string) $row['invitation_group_id']),
+                            esc_attr($row['name'])
+                        );
                     ?>
-                    <tr data-group-id="<?= esc_attr($group->id); ?>"
-                        data-group-name="<?= esc_attr($group->name); ?>"
-                        data-name-lower="<?= esc_attr(strtolower($group->name)); ?>">
+                    <tr <?= $dataAttrs; ?> data-name-lower="<?= esc_attr(strtolower($row['name'] . ' ' . $memberList)); ?>">
                         <td>
-                            <a href="<?= esc_url($cgUrl); ?>">
-                                <strong><?= esc_html($group->name); ?></strong>
-                            </a>
+                            <?php if ($row['connection'] !== null): ?>
+                                <a href="<?= esc_url(AdminMenu::tabUrl(AdminMenu::TAB_CONNECTION_GROUPS, ['action' => 'edit', 'id' => $row['connection']->id])); ?>">
+                                    <strong><?= esc_html($row['name']); ?></strong>
+                                </a>
+                            <?php else: ?>
+                                <strong><?= esc_html($row['name']); ?></strong>
+                                <span class="description" style="display:block;">Individual invitation</span>
+                            <?php endif; ?>
                         </td>
                         <td><?= esc_html($memberList ?: '—'); ?></td>
                         <td>
@@ -4902,21 +5020,19 @@ final class EventsPage extends AbstractAdminPage
                         <td style="text-align:center;">
                             <button type="button"
                                     class="button button-small eim-messages-open"
-                                    data-group-id="<?= esc_attr($group->id); ?>"
-                                    data-group-name="<?= esc_attr($group->name); ?>"
+                                    <?= $dataAttrs; ?>
                                     data-unread-only="0">
-                                <?= esc_html($total); ?>
+                                <?= esc_html((string) $row['total']); ?>
                             </button>
                         </td>
                         <td style="text-align:center;">
-                            <?php if ($unread > 0): ?>
+                            <?php if ($row['unread'] > 0): ?>
                                 <button type="button"
                                         class="button button-small eim-messages-open"
                                         style="background:#d63638;border-color:#b32d2e;color:#fff;"
-                                        data-group-id="<?= esc_attr($group->id); ?>"
-                                        data-group-name="<?= esc_attr($group->name); ?>"
+                                        <?= $dataAttrs; ?>
                                         data-unread-only="1">
-                                    <?= esc_html($unread); ?>
+                                    <?= esc_html((string) $row['unread']); ?>
                                 </button>
                             <?php else: ?>
                                 <span style="color:#999;">0</span>
