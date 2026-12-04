@@ -712,6 +712,10 @@
                 }
             }
 
+            let files = [];
+            try { files = JSON.parse(d.files || '[]'); } catch { files = []; }
+            window.eimFilePickers?.['eim-li-files']?.setFiles(files);
+
             if (this.#formTitle)  this.#formTitle.textContent = 'Edit Line Item';
             if (this.#submitBtn)  this.#submitBtn.value = 'Update Line Item';
             if (this.#cancelWrap) this.#cancelWrap.style.display = '';
@@ -743,6 +747,7 @@
             window.eimVendorPickers?.['eim-li-vendor-picker']?.clear();
             window.eimCategoryPickers?.['eim-li-cat-picker']?.clear();
             window.eimLineItemImagePicker?.clearSelection();
+            window.eimFilePickers?.['eim-li-files']?.clear();
 
             if (this.#formTitle)  this.#formTitle.textContent = 'Add Line Item';
             if (this.#submitBtn)  this.#submitBtn.value = 'Add Line Item';
@@ -771,7 +776,7 @@
      * on the "Add Line Item" form inside a budget plan detail page.
      *
      * When an item is selected, the global fields (label, vendor, unit cost,
-     * website URL, notes, image) are pre-filled from the library record and
+     * website URL, notes, image, files) are pre-filled from the library record and
      * global_item_id is set so the save handler knows to link (not create).
      * Clearing the selection resets global_item_id to 0 and leaves the form
      * fields editable for creating a brand-new item.
@@ -896,6 +901,9 @@
             } else {
                 window.eimLineItemImagePicker?.clearSelection();
             }
+
+            // Files live on the library item, so carry them over too.
+            window.eimFilePickers?.['eim-li-files']?.setFiles(item.files || []);
 
             // Update UI.
             if (this.#searchInput)   this.#searchInput.value = '';

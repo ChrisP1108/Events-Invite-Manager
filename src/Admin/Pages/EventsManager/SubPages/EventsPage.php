@@ -22,6 +22,7 @@ use EventsInviteManager\Models\Location;
 use EventsInviteManager\Models\QrCode;
 use EventsInviteManager\Models\RequestedInviteeAddOn;
 use EventsInviteManager\Models\RsvpArrival;
+use EventsInviteManager\Models\RsvpStay;
 use EventsInviteManager\Services\ChildEventInvitationSync;
 use EventsInviteManager\Services\QrCodeService;
 
@@ -1588,7 +1589,7 @@ final class EventsPage extends AbstractAdminPage
             'First Name', 'Last Name', 'Email', 'Phone',
             'RSVP Status', 'Registered At',
             'Food Selection', 'Beverage Selection', 'Dietary Notes', 'Lodging Selection',
-            'Anticipated Arrival', 'Arrival Date', 'Arrival Time', 'Arrival Time Zone',
+            'Anticipated Arrival', 'Arrival Date', 'Arrival Time', 'Arrival Time Zone', 'Staying At',
         ]);
         foreach ($groups as [$group, $qrCode, $members]) {
             foreach ($members as $member) {
@@ -1611,6 +1612,7 @@ final class EventsPage extends AbstractAdminPage
                     $member->dietaryNotes ?? '',
                     $this->lodgingLabelForMember($member, $lodgingById),
                     ...$this->arrivalCsvColumns($group, $member->id),
+                    $this->stayLabelFor($group, $member->id),
                 ]);
             }
         }
@@ -1717,6 +1719,7 @@ final class EventsPage extends AbstractAdminPage
                     'lodging_selection'=> $this->lodgingLabelForMember($m, $lodgingById) ?: null,
                     'lodging_confirmed_at' => $m->lodgingConfirmedAt,
                     'arrival'          => RsvpArrival::payload($this->arrivalFor($group, $m->id), ''),
+                    'staying_at'       => $this->stayLabelFor($group, $m->id) ?: null,
                 ];
             }, $members);
 
@@ -1917,10 +1920,175 @@ final class EventsPage extends AbstractAdminPage
         return $this->arrivalCache[$rootGroupId][$inviteeId] ?? null;
     }
 
-    /** "Fri, Jun 11, 2027 at 3:30 PM (America/Denver)", "Not sure yet", or '' when not answered. */
+    /** "Fri, Jun 11, 2027 at 3:30 PM (America/Denver)", "Not sure when yet", or '' when not answered. */
     private function arrivalLabelFor(InvitationGroup $group, int $inviteeId): string
     {
         return $this->arrivalFor($group, $inviteeId)?->label() ?? '';
+    }
+
+    /** @var array<int, array<int, array{event: Event, members: array<int, Invitee>, options: array<int, MenuItem>}>> */
+    private array $familyCache = [];
+
+    /**
+     * Every event in a group's parent/child family (parent first), with that
+     * event's members keyed by invitee and its menu items keyed by ID.
+     * Empty for a standalone event.
+     *
+     * @return array<int, array{event: Event, members: array<int, Invitee>, options: array<int, MenuItem>}>
+     */
+    private function familyFor(InvitationGroup $group): array
+    {
+        $rootGroupId = $group->inheritedFromGroupId ?? $group->id;
+
+        if (isset($this->familyCache[$rootGroupId])) {
+            return $this->familyCache[$rootGroupId];
+        }
+
+        $rootGroup = $group->inheritedFromGroupId === null ? $group : InvitationGroup::find($rootGroupId);
+        $rootEvent = $rootGroup !== null ? Event::find($rootGroup->eventId) : null;
+        $children  = $rootEvent !== null ? Event::childrenOf($rootEvent->id) : [];
+
+        if ($rootGroup === null || $rootEvent === null || empty($children)) {
+            return $this->familyCache[$rootGroupId] = [];
+        }
+
+        $pairs = [[$rootEvent, $rootGroup]];
+        foreach ($children as $child) {
+            $childGroup = InvitationGroup::findByInheritance($child->id, $rootGroup->id);
+            if ($childGroup !== null) {
+                $pairs[] = [$child, $childGroup];
+            }
+        }
+
+        // Date/time order, earliest first (undated last), like the guest RSVP.
+        usort($pairs, static function (array $a, array $b): int {
+            [$startA, $startB] = [$a[0]->startDatetime, $b[0]->startDatetime];
+            if ($startA === $startB) {
+                return 0;
+            }
+            if ($startA === null || $startA === '') {
+                return 1;
+            }
+            if ($startB === null || $startB === '') {
+                return -1;
+            }
+            return strcmp($startA, $startB);
+        });
+
+        $family = [];
+        foreach ($pairs as [$event, $eventGroup]) {
+            $members = [];
+            foreach ($eventGroup->getMembers() as $m) {
+                $members[$m->id] = $m;
+            }
+            $options = [];
+            foreach (MenuItem::forEvent($event->id) as $item) {
+                $options[$item->id] = $item;
+            }
+            $family[] = ['event' => $event, 'members' => $members, 'options' => $options];
+        }
+
+        return $this->familyCache[$rootGroupId] = $family;
+    }
+
+    /**
+     * One person's answers for every event on the invitation, e.g.
+     *
+     *   Wedding Ceremony: Attending
+     *     Meal: Herb Chicken · Drink: Sparkling Wine
+     *     Dietary: Shellfish allergy
+     *   Send Off Brunch: Not attending
+     *
+     * Empty for a standalone event (the popup's own rows already cover it).
+     */
+    private function familyAnswersFor(InvitationGroup $group, int $inviteeId): string
+    {
+        $lines = [];
+
+        foreach ($this->familyFor($group) as $entry) {
+            $member = $entry['members'][$inviteeId] ?? null;
+            if ($member === null) {
+                continue;
+            }
+
+            $lines[] = $entry['event']->name . ': ' . $this->rsvpStatusLabel($member->rsvpStatus);
+
+            if ($member->rsvpStatus !== InvitationGroup::RSVP_ATTENDING) {
+                continue;
+            }
+
+            $choices = array_filter([
+                ($label = $this->menuSelectionLabel($member->foodOptionId, $entry['options'])) !== '' ? 'Meal: ' . $label : '',
+                ($label = $this->menuSelectionLabel($member->beverageOptionId, $entry['options'])) !== '' ? 'Drink: ' . $label : '',
+            ]);
+            if (!empty($choices)) {
+                $lines[] = '  ' . implode(' · ', $choices);
+            }
+            $lines[] = '  Dietary: ' . (trim($member->dietaryNotes) !== '' ? $member->dietaryNotes : 'None');
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Who is attending, declined or unanswered for each event on the invitation.
+     *
+     * @return array<int, array{label: string, value: string}>
+     */
+    private function familyAttendanceRows(InvitationGroup $group): array
+    {
+        $rows = [];
+
+        foreach ($this->familyFor($group) as $entry) {
+            $by = [InvitationGroup::RSVP_ATTENDING => [], InvitationGroup::RSVP_DECLINED => [], InvitationGroup::RSVP_PENDING => []];
+            foreach ($entry['members'] as $m) {
+                $by[isset($by[$m->rsvpStatus]) ? $m->rsvpStatus : InvitationGroup::RSVP_PENDING][] = $m->fullName();
+            }
+
+            $rows[] = [
+                'label' => $entry['event']->name,
+                'value' => implode("\n", array_filter([
+                    $by[InvitationGroup::RSVP_ATTENDING] ? 'Attending: ' . implode(', ', $by[InvitationGroup::RSVP_ATTENDING]) : '',
+                    $by[InvitationGroup::RSVP_DECLINED] ? 'Not attending: ' . implode(', ', $by[InvitationGroup::RSVP_DECLINED]) : '',
+                    $by[InvitationGroup::RSVP_PENDING] ? 'Not answered: ' . implode(', ', $by[InvitationGroup::RSVP_PENDING]) : '',
+                ])),
+            ];
+        }
+
+        return $rows;
+    }
+
+    /** @var array<int, array<int, RsvpStay>> Stays by root invitation group, then invitee. */
+    private array $stayCache = [];
+
+    /** @var array<int, array<int, string>> Lodging option names by lodging event. */
+    private array $lodgingNameCache = [];
+
+    /**
+     * Where a member will stay for the whole invitation ("Hotel Thaynes",
+     * "Other: …", "Prefer not to disclose"), or '' when not answered.
+     * Stored once per person on the parent invitation.
+     */
+    private function stayLabelFor(InvitationGroup $group, int $inviteeId): string
+    {
+        $rootGroupId = $group->inheritedFromGroupId ?? $group->id;
+
+        $this->stayCache[$rootGroupId] ??= RsvpStay::forGroup($rootGroupId);
+
+        $stay = $this->stayCache[$rootGroupId][$inviteeId] ?? null;
+
+        if ($stay === null) {
+            return '';
+        }
+
+        if (!isset($this->lodgingNameCache[$stay->lodgingEventId])) {
+            $this->lodgingNameCache[$stay->lodgingEventId] = [];
+            foreach (EventLodging::forEvent($stay->lodgingEventId) as $option) {
+                $this->lodgingNameCache[$stay->lodgingEventId][$option->id] = $option->name;
+            }
+        }
+
+        return $stay->label($this->lodgingNameCache[$stay->lodgingEventId]);
     }
 
     /** @return string[] Anticipated Arrival, Arrival Date, Arrival Time, Arrival Time Zone. */
@@ -3916,7 +4084,7 @@ final class EventsPage extends AbstractAdminPage
     private function sanitizeEventGroupSortKey(string $key): string
     {
         $key = sanitize_key($key);
-        return in_array($key, ['name', 'email', 'has_address', 'members', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $key : 'name';
+        return in_array($key, ['name', 'connection_group', 'email', 'has_address', 'members', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $key : 'name';
     }
 
     private function sanitizeEventGiftSortKey(string $key): string
@@ -3934,7 +4102,7 @@ final class EventsPage extends AbstractAdminPage
     private function sanitizeEventGroupFieldKey(string $field): string
     {
         $field = sanitize_key($field);
-        return in_array($field, ['name', 'email', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $field : '';
+        return in_array($field, ['name', 'connection_group', 'email', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $field : '';
     }
 
     private function sanitizeEventGiftFieldKey(string $field): string
@@ -4038,6 +4206,35 @@ final class EventsPage extends AbstractAdminPage
     }
 
     /**
+     * The photo header RsvpDetailsModal draws for a person (image or
+     * placeholder, order number, name linking to the invitee, Primary tag and
+     * the editable seat). Shared by the group and per-person Details popups.
+     *
+     * @return array<string,mixed>
+     */
+    private function detailsPersonHeader(InvitationGroup $group, Invitee $m, int $position, string $seatGroupLabel): array
+    {
+        return [
+            'name'       => $m->fullName(),
+            'position'   => $position,
+            'isPrimary'  => $m->id === $group->primaryInviteeId,
+            'imageThumb' => $m->imageUrl('thumbnail'),
+            'imageFull'  => $m->imageUrl('full'),
+            'editUrl'    => AdminMenu::tabUrl(AdminMenu::TAB_INVITEES, ['action' => 'edit', 'id' => $m->id]),
+            'seat'       => [
+                'groupId'    => $group->id,
+                'inviteeId'  => $m->id,
+                'value'      => $m->seatAssignment,
+                'firstName'  => $m->firstName,
+                'lastName'   => $m->lastName,
+                'email'      => $m->email,
+                'phone'      => $m->phone,
+                'groupLabel' => $seatGroupLabel,
+            ],
+        ];
+    }
+
+    /**
      * Builds the Details modal payload for an invitee on an event invitation row.
      *
      * @param Invitee     $member
@@ -4056,19 +4253,33 @@ final class EventsPage extends AbstractAdminPage
         ?string $lodgingConfirmedAt = null,
         string $lodgingNotes = '',
         string $arrivalLabel = '',
+        string $stayLabel = '',
+        string $allEvents = '',
+        ?array $person = null,
+        ?InvitationGroup $noteGroup = null,
     ): array {
         $fullName = $member->fullName();
 
         $sections = [
-            [
-                'heading' => 'Invitee Information',
-                'rows'    => [
-                    ['label' => 'Name',    'value' => $fullName],
-                    ['label' => 'Email',   'value' => $member->email],
-                    ['label' => 'Phone',   'value' => $member->phone],
-                    ['label' => 'Address', 'value' => $member->formattedAddress()],
+            // With a person header (photo, name, seat) the name row is redundant.
+            $person !== null
+                ? [
+                    'person' => $person,
+                    'rows'   => [
+                        ['label' => 'Email',   'value' => $member->email],
+                        ['label' => 'Phone',   'value' => $member->phone],
+                        ['label' => 'Address', 'value' => $member->formattedAddress()],
+                    ],
+                ]
+                : [
+                    'heading' => 'Invitee Information',
+                    'rows'    => [
+                        ['label' => 'Name',    'value' => $fullName],
+                        ['label' => 'Email',   'value' => $member->email],
+                        ['label' => 'Phone',   'value' => $member->phone],
+                        ['label' => 'Address', 'value' => $member->formattedAddress()],
+                    ],
                 ],
-            ],
             [
                 'heading' => 'RSVP Response',
                 'rows'    => [
@@ -4078,9 +4289,23 @@ final class EventsPage extends AbstractAdminPage
                     ['label' => 'Beverage',      'value' => $beverageLabel ?: ''],
                     ['label' => 'Dietary Notes', 'value' => $member->dietaryNotes],
                     ['label' => 'Anticipated Arrival', 'value' => $arrivalLabel],
+                    ['label' => 'Staying At', 'value' => $stayLabel],
                 ],
             ],
         ];
+
+        if ($allEvents !== '') {
+            $sections[] = ['heading' => 'All Events on This Invitation', 'rows' => [['label' => 'Answers', 'value' => $allEvents]]];
+        }
+
+        // The note the invitation left for the couple (one per invitation).
+        if ($noteGroup !== null) {
+            $noteRows = [['label' => 'RSVP Notes', 'value' => $noteGroup->rsvpNotes]];
+            if (trim($noteGroup->rsvpNotes) !== '' && $noteGroup->rsvpNotesUpdatedAt) {
+                $noteRows[] = ['label' => 'Notes Updated', 'value' => $this->formatAdminDateTime($noteGroup->rsvpNotesUpdatedAt)];
+            }
+            $sections[] = ['heading' => 'Invitation Note', 'rows' => $noteRows];
+        }
 
         if ($lodgingLabel !== '' || $lodgingConfirmedAt !== null) {
             $lodgingRows = [
@@ -4159,12 +4384,19 @@ final class EventsPage extends AbstractAdminPage
             ];
         }
 
-        $responseRows = [
-            ['label' => 'RSVP Notes', 'value' => $group->rsvpNotes],
-        ];
-        if (trim($group->rsvpNotes) !== '' && $group->rsvpNotesUpdatedAt) {
-            $responseRows[] = ['label' => 'Notes Updated', 'value' => $this->formatAdminDateTime($group->rsvpNotesUpdatedAt)];
+        // The note guests leave for the couple: one per invitation, stored on
+        // the parent's group (a child event's group reads its parent's).
+        $noteGroup = $group->inheritedFromGroupId !== null ? (InvitationGroup::find($group->inheritedFromGroupId) ?? $group) : $group;
+        $noteRows  = [['label' => 'RSVP Notes', 'value' => $noteGroup->rsvpNotes]];
+        if (trim($noteGroup->rsvpNotes) !== '' && $noteGroup->rsvpNotesUpdatedAt) {
+            $noteRows[] = ['label' => 'Notes Updated', 'value' => $this->formatAdminDateTime($noteGroup->rsvpNotesUpdatedAt)];
         }
+        // A note written for this child event through the older one-event RSVP.
+        if ($noteGroup !== $group && trim($group->rsvpNotes) !== '') {
+            $noteRows[] = ['label' => 'Note for this event', 'value' => $group->rsvpNotes];
+        }
+
+        $responseRows = [];
         $hasLodgingData = $groupLodgingLabel !== '' || $group->lodgingBooked || trim($group->lodgingNotes) !== '';
         if ($event->lodgingEnabled || $hasLodgingData) {
             $bookedValue = $group->lodgingBooked
@@ -4172,12 +4404,16 @@ final class EventsPage extends AbstractAdminPage
                 : 'No';
             $responseRows[] = ['label' => 'Lodging',           'value' => $groupLodgingLabel];
             $responseRows[] = ['label' => 'Lodging Confirmed', 'value' => $this->formatAdminDateTime($groupLodgingConfirmedAt)];
-            $responseRows[] = ['label' => 'Lodging Booked',    'value' => $bookedValue];
+            // The guest form no longer asks; only show an answer given earlier.
+            if ($group->lodgingBooked) {
+                $responseRows[] = ['label' => 'Lodging Booked', 'value' => $bookedValue];
+            }
             $responseRows[] = ['label' => 'Lodging Notes',     'value' => $group->lodgingNotes];
         }
 
         $sections = [
             ['heading' => 'Invitation', 'rows' => $invitationRows],
+            ['heading' => 'Invitation Note', 'rows' => $noteRows],
             [
                 'heading' => sprintf('RSVP Status (%d of %d attending)', $attendingCount, count($members)),
                 'rows'    => [
@@ -4186,8 +4422,18 @@ final class EventsPage extends AbstractAdminPage
                     ['label' => sprintf('Pending (%d)', count($namesByStatus[InvitationGroup::RSVP_PENDING])), 'value' => $nameList($namesByStatus[InvitationGroup::RSVP_PENDING])],
                 ],
             ],
-            ['heading' => 'RSVP Form Responses (Group)', 'rows' => $responseRows],
         ];
+
+        if (!empty($responseRows)) {
+            $sections[] = ['heading' => 'RSVP Form Responses (Group)', 'rows' => $responseRows];
+        }
+
+        // The whole invitation: every event in the parent/child family, so
+        // child-event answers are visible from here too.
+        $familyRows = $this->familyAttendanceRows($group);
+        if (!empty($familyRows)) {
+            $sections[] = ['heading' => 'All Events on This Invitation', 'rows' => $familyRows];
+        }
 
         // Label shown in the Seating Assignments table when a seat is first assigned from the modal.
         $seatGroupLabel = $connectionGroup?->name ?: ($primaryInvitee?->fullName() ?? 'Group ' . $group->id);
@@ -4208,9 +4454,15 @@ final class EventsPage extends AbstractAdminPage
                 if ($event->beverageOptionsEnabled || $bevLabel !== '') {
                     $rows[] = ['label' => 'Beverage', 'value' => $bevLabel];
                 }
-                $rows[] = ['label' => 'Dietary Notes', 'value' => $m->dietaryNotes];
+                // Dietary needs are a required answer: empty means "none".
+                $rows[] = ['label' => 'Dietary Notes', 'value' => trim($m->dietaryNotes) !== '' ? $m->dietaryNotes : 'None'];
             }
             $rows[] = ['label' => 'Anticipated Arrival', 'value' => $this->arrivalLabelFor($group, $m->id)];
+            $rows[] = ['label' => 'Staying At', 'value' => $this->stayLabelFor($group, $m->id)];
+            $allEvents = $this->familyAnswersFor($group, $m->id);
+            if ($allEvents !== '') {
+                $rows[] = ['label' => 'All Events', 'value' => $allEvents];
+            }
             $rows[] = ['label' => 'Email',   'value' => $m->email];
             $rows[] = ['label' => 'Phone',   'value' => $m->phone];
             $rows[] = ['label' => 'Address', 'value' => $m->formattedAddress()];
@@ -4218,24 +4470,7 @@ final class EventsPage extends AbstractAdminPage
             // Rendered by RsvpDetailsModal as an image + name + editable seat header
             // above the rows (replaces the old per-group seating accordion).
             $sections[] = [
-                'person' => [
-                    'name'       => $m->fullName(),
-                    'position'   => $index + 1,
-                    'isPrimary'  => $m->id === $group->primaryInviteeId,
-                    'imageThumb' => $m->imageUrl('thumbnail'),
-                    'imageFull'  => $m->imageUrl('full'),
-                    'editUrl'    => AdminMenu::tabUrl(AdminMenu::TAB_INVITEES, ['action' => 'edit', 'id' => $m->id]),
-                    'seat'       => [
-                        'groupId'    => $group->id,
-                        'inviteeId'  => $m->id,
-                        'value'      => $m->seatAssignment,
-                        'firstName'  => $m->firstName,
-                        'lastName'   => $m->lastName,
-                        'email'      => $m->email,
-                        'phone'      => $m->phone,
-                        'groupLabel' => $seatGroupLabel,
-                    ],
-                ],
+                'person' => $this->detailsPersonHeader($group, $m, $index + 1, $seatGroupLabel),
                 'rows'   => $rows,
             ];
         }
@@ -4266,14 +4501,18 @@ final class EventsPage extends AbstractAdminPage
             return $groups;
         }
 
-        $needle = strtolower($search);
+        $needle   = strtolower($search);
+        $cgLabels = in_array($field, ['', 'connection_group'], true) ? $this->connectionGroupLabels($groups) : [];
 
         return array_values(array_filter(
             $groups,
-            function (InvitationGroup $group) use ($needle, $field, $dateFormat): bool {
+            function (InvitationGroup $group) use ($needle, $field, $dateFormat, $cgLabels): bool {
                 $members = $group->getMembers();
 
                 switch ($field) {
+                    case 'connection_group':
+                        return str_contains(strtolower($cgLabels[$group->id] ?? ''), $needle);
+
                     case 'name':
                         foreach ($members as $m) {
                             if (str_contains(strtolower($m->firstName . ' ' . $m->lastName), $needle)) {
@@ -4323,8 +4562,9 @@ final class EventsPage extends AbstractAdminPage
                         return str_contains(strtolower($group->rsvpNotes), $needle);
 
                     default:
-                        // Any: search member names, emails, and group RSVP notes.
-                        if (str_contains(strtolower($group->rsvpNotes), $needle)) {
+                        // Any: search member names, emails, connection group, and group RSVP notes.
+                        if (str_contains(strtolower($group->rsvpNotes), $needle)
+                            || str_contains(strtolower($cgLabels[$group->id] ?? ''), $needle)) {
                             return true;
                         }
                         foreach ($members as $m) {
@@ -4337,6 +4577,57 @@ final class EventsPage extends AbstractAdminPage
                 }
             }
         ));
+    }
+
+    /**
+     * Builds the "Connection Group" column label for each invitation group.
+     *
+     * - A connection group containing every member of the group → its name.
+     * - Members come from a connection group but extras were added (or no single
+     *   connection group covers everyone) → "Custom".
+     * - A lone invitee who is in no connection group → "N/A".
+     *
+     * @param InvitationGroup[] $groups
+     * @return array<int, string> Labels keyed by invitation group ID.
+     */
+    private function connectionGroupLabels(array $groups): array
+    {
+        $allMemberIds = [];
+        foreach ($groups as $group) {
+            foreach ($group->getMembers() as $m) {
+                $allMemberIds[] = $m->id;
+            }
+        }
+        $cgsByInvitee = ConnectionGroup::forInvitees($allMemberIds);
+
+        $labels = [];
+        foreach ($groups as $group) {
+            $memberIds = array_map(static fn(Invitee $m): int => $m->id, $group->getMembers());
+
+            $candidates = [];
+            foreach ($memberIds as $id) {
+                foreach ($cgsByInvitee[$id] ?? [] as $cg) {
+                    $candidates[$cg->id] = $cg;
+                }
+            }
+
+            if (empty($candidates)) {
+                $labels[$group->id] = count($memberIds) > 1 ? 'Custom' : 'N/A';
+                continue;
+            }
+
+            $label = 'Custom';
+            foreach ($candidates as $cg) {
+                $cgIds = array_map(static fn(Invitee $m): int => $m->id, $cg->getMembers());
+                if (empty(array_diff($memberIds, $cgIds))) {
+                    $label = $cg->name;
+                    break;
+                }
+            }
+            $labels[$group->id] = $label;
+        }
+
+        return $labels;
     }
 
     /**
@@ -4354,8 +4645,13 @@ final class EventsPage extends AbstractAdminPage
             $primaryInviteeMap = Invitee::findMany(array_map(fn($g) => $g->primaryInviteeId, $groups));
         }
 
+        $cgLabels = $sort === 'connection_group' ? $this->connectionGroupLabels($groups) : [];
+
         $mul = $order === 'desc' ? -1 : 1;
-        usort($groups, function (InvitationGroup $a, InvitationGroup $b) use ($sort, $mul, $primaryInviteeMap): int {
+        usort($groups, function (InvitationGroup $a, InvitationGroup $b) use ($sort, $mul, $primaryInviteeMap, $cgLabels): int {
+            if ($sort === 'connection_group') {
+                return $mul * strcasecmp($cgLabels[$a->id] ?? '', $cgLabels[$b->id] ?? '');
+            }
             if ($sort === 'name') {
                 $aInv = $primaryInviteeMap[$a->primaryInviteeId] ?? null;
                 $bInv = $primaryInviteeMap[$b->primaryInviteeId] ?? null;
@@ -4565,6 +4861,7 @@ final class EventsPage extends AbstractAdminPage
 
         // Pre-fetch connection groups for every primary invitee (Details modal title/summary).
         $cgsByPrimary = ConnectionGroup::forInvitees($primaryIds);
+        $cgLabels     = $this->connectionGroupLabels($groups);
 
         foreach ($groups as $i => $group) {
             $members              = $group->getMembers();
@@ -4597,6 +4894,8 @@ final class EventsPage extends AbstractAdminPage
             // Only disambiguate (extra queries) when the primary belongs to several connection groups.
             $primaryCgs           = $cgsByPrimary[$group->primaryInviteeId] ?? [];
             $connectionGroup      = count($primaryCgs) > 1 ? ConnectionGroup::forInvitationGroup($group) : ($primaryCgs[0] ?? null);
+            // Guests write one note for the whole invitation; a child event's group reads its parent's.
+            $noteGroup            = $group->inheritedFromGroupId !== null ? (InvitationGroup::find($group->inheritedFromGroupId) ?? $group) : $group;
             $groupDetailsPayload  = $this->groupDetailsPayload(
                 $event,
                 $group,
@@ -4632,7 +4931,13 @@ final class EventsPage extends AbstractAdminPage
                             $foodLabel      = $this->menuSelectionLabel($member->foodOptionId, $rsvpOptionMap);
                             $bevLabel       = $this->menuSelectionLabel($member->beverageOptionId, $rsvpOptionMap);
                             $arrivalLabel   = $this->arrivalLabelFor($group, $member->id);
-                            $detailsPayload = $this->memberDetailsPayload($member, $foodLabel ?: null, $bevLabel ?: null, $groupLodgingLabel, $groupLodgingConfirmedAt, $group->lodgingNotes, $arrivalLabel);
+                            $stayLabel      = $this->stayLabelFor($group, $member->id);
+                            $detailsPayload = $this->memberDetailsPayload(
+                                $member, $foodLabel ?: null, $bevLabel ?: null, $groupLodgingLabel, $groupLodgingConfirmedAt, $group->lodgingNotes,
+                                $arrivalLabel, $stayLabel, $this->familyAnswersFor($group, $member->id),
+                                $this->detailsPersonHeader($group, $member, $memberPosition, $connectionGroup?->name ?: ($primaryInvitee?->fullName() ?? 'Group ' . $group->id)),
+                                $noteGroup
+                            );
                             ?>
                             <span class="eim-group-member-tag<?= $isPrimary ? ' eim-group-member-primary' : ''; ?>">
                                 <span class="eim-member-dropdown">
@@ -4673,15 +4978,7 @@ final class EventsPage extends AbstractAdminPage
                                         <?php endif; ?>
                                     </div>
                                 </span>
-                                <?php if ($foodLabel || $bevLabel || $member->dietaryNotes || $arrivalLabel !== ''): ?>
-                                <span style="display:block;font-size:10px;color:#666;line-height:1.5;padding:1px 2px 2px;">
-                                    <?php if ($foodLabel): ?><span>Food: <?= esc_html($foodLabel); ?></span><?php endif; ?>
-                                    <?php if ($foodLabel && $bevLabel): ?> &middot; <?php endif; ?>
-                                    <?php if ($bevLabel): ?><span>Drink: <?= esc_html($bevLabel); ?></span><?php endif; ?>
-                                    <?php if ($member->dietaryNotes): ?><span style="display:block;font-style:italic;"><?= esc_html($member->dietaryNotes); ?></span><?php endif; ?>
-                                    <?php if ($arrivalLabel !== ''): ?><span style="display:block;">Arrives: <?= esc_html($arrivalLabel); ?></span><?php endif; ?>
-                                </span>
-                                <?php endif; ?>
+                                <?php // RSVP answers (meals, dietary needs, arrival, stay) are in this member's Details popup, not under the name. ?>
                                 <?php if (!$isChild): ?>
                                 <a href="<?= esc_url($removeUrl); ?>"
                                    class="eim-member-remove-link"
@@ -4692,6 +4989,7 @@ final class EventsPage extends AbstractAdminPage
                         <?php endforeach; ?>
                     </span>
                 </td>
+                <td><?= esc_html($cgLabels[$group->id] ?? 'N/A'); ?></td>
                 <td>
                     <?php if ($primaryInvitee): ?>
                         <a href="mailto:<?= esc_attr($primaryInvitee->email); ?>"><?= esc_html($primaryInvitee->email); ?></a>
@@ -4741,16 +5039,6 @@ final class EventsPage extends AbstractAdminPage
                         <a href="<?= esc_url($groupQrCode->svgUrl()); ?>" download style="font-size:12px;">SVG</a>
                         <span class="eim-action-sep">|</span>
                         <a href="<?= esc_url($groupQrCode->pngUrl()); ?>" download style="font-size:12px;">PNG</a>
-                    <?php else: ?>
-                        <span style="color:#999;">—</span>
-                    <?php endif; ?>
-                </td>
-                <td class="eim-rsvp-notes-cell">
-                    <?php if (trim($group->rsvpNotes) !== ''): ?>
-                        <div class="eim-rsvp-notes-preview"><?= esc_html($group->rsvpNotes); ?></div>
-                        <?php if ($group->rsvpNotesUpdatedAt): ?>
-                            <span class="description">Updated <?= esc_html($this->formatAdminDateTime($group->rsvpNotesUpdatedAt)); ?></span>
-                        <?php endif; ?>
                     <?php else: ?>
                         <span style="color:#999;">—</span>
                     <?php endif; ?>
@@ -5291,10 +5579,10 @@ final class EventsPage extends AbstractAdminPage
             '',
             [
                 ['value' => 'name',        'label' => 'Group Members'],
+                ['value' => 'connection_group', 'label' => 'Connection Group'],
                 ['value' => 'email',       'label' => 'Email'],
                 ['value' => 'invite_sent', 'label' => 'Invite Sent'],
                 ['value' => 'attending',   'label' => 'Registered'],
-                ['value' => 'rsvp_notes',  'label' => 'RSVP Notes'],
             ]
         ); ?>
 
@@ -5319,13 +5607,13 @@ final class EventsPage extends AbstractAdminPage
                 <tr>
                     <?= $this->renderLeadingHeaderCells('event-groups-' . $event->id); ?>
                     <th style="width:20%;"><?= $this->sortLink('Group Members',   'name',        AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:10%;"><?= $this->sortLink('Connection Group', 'connection_group', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:14%;"><?= $this->sortLink('Email (Primary)', 'email',       AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:8%;"><?= $this->sortLink('Has Address',      'has_address', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:10%;"><?= $this->sortLink('Invite Sent',     'invite_sent', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:9%;"><?= $this->sortLink('Registered',       'attending',   AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:10%;">Confirmation Code</th>
                     <th style="width:8%;">QR Codes</th>
-                    <th style="width:10%;"><?= $this->sortLink('RSVP Notes',      'rsvp_notes',  AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:15%;">Actions</th>
                 </tr>
             </thead>

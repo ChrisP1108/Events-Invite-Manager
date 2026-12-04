@@ -13,6 +13,7 @@ use EventsInviteManager\Models\InvitationGroup;
 use EventsInviteManager\Models\Invitee;
 use EventsInviteManager\Models\MenuItem;
 use EventsInviteManager\Models\RsvpArrival;
+use EventsInviteManager\Models\RsvpStay;
 use EventsInviteManager\Services\RsvpBundle;
 use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpFlowResolver;
@@ -40,6 +41,7 @@ use WP_REST_Response;
  *     }],
  *     "arrivals": [{ "invitee_id": 17, "status": "unanswered"|"unknown"|"date"|"datetime",
  *                    "date": "2027-06-11", "time": "15:30" }],
+ *     "stays": [{ "invitee_id": 17, "choice": "lodging:3"|"other"|"undisclosed", "details": "…" }],
  *     "rsvp_notes": "…"                    // the invitation-wide note (root event's group)
  *   }
  *
@@ -50,7 +52,12 @@ use WP_REST_Response;
  * - Only people on the invitation and events the code is authorised for are
  *   accepted. A member omitted from an event keeps their current answer; a
  *   pending member is never declined implicitly.
- * - Each event's RSVP window applies on its own (RsvpBundle::access()).
+ * - The parent's RSVP window applies to every event in the family
+ *   (RsvpBundle::accessFor()); each event's answers decide whether it is
+ *   closed or only attendance-locked after the deadline.
+ * - Everyone attending anything must have an arrival answer (a date, or
+ *   "unknown"), a stay when the family offers lodging, and — when newly
+ *   attending an event — a dietary answer (`dietary_notes`, empty meaning none).
  * - Attending members must have every required menu choice, and an event
  *   requiring lodging must have a lodging choice for its attending guests.
  *   Not attending clears that event's selections, as POST /register does.
@@ -102,6 +109,7 @@ class RsvpBundleController extends AbstractApiController
             'events'   => $request->get_param('events'),
             'arrivals' => $request->get_param('arrivals'),
             'notes'    => $request->get_param('rsvp_notes'),
+            'stays'    => $request->get_param('stays'),
         ];
         $expectedRevision = trim((string) ($request->get_param('expected_revision') ?? ''));
 
@@ -204,6 +212,50 @@ class RsvpBundleController extends AbstractApiController
 
         $seenEvents = [];
 
+        // ── Stays (once per person), parsed first: they also answer the
+        //    lodging event's own lodging requirement ──
+        $stayEntry      = $bundle->stayEntry();
+        $validStayIds   = $stayEntry !== null
+            ? array_map(static fn(EventLodging $l): int => $l->id, EventLodging::forEvent($stayEntry['event']->id))
+            : [];
+        $rootMemberIds  = array_map(static fn(Invitee $m): int => $m->id, $bundle->members());
+        $providedStays  = [];
+        $rawStays       = $input['stays'] ?? null;
+
+        if ($rawStays !== null && !is_array($rawStays)) {
+            $errors['stays'] = 'Where you\'re staying was not understood.';
+            $rawStays = [];
+        }
+
+        foreach ($rawStays ?? [] as $rawStay) {
+            $inviteeId = is_array($rawStay) ? (int) ($rawStay['invitee_id'] ?? 0) : 0;
+            $sKey      = 'stays.' . $inviteeId;
+
+            if (!in_array($inviteeId, $rootMemberIds, true)) {
+                $errors[$sKey] = 'This guest is not on your invitation.';
+                continue;
+            }
+
+            if ($stayEntry === null) {
+                $errors[$sKey] = 'This invitation doesn\'t ask where guests are staying.';
+                continue;
+            }
+
+            if (array_key_exists($inviteeId, $providedStays)) {
+                $errors[$sKey] = 'This guest\'s stay was sent more than once.';
+                continue;
+            }
+
+            $result = RsvpStay::normalize($rawStay, $validStayIds);
+            foreach ($result['errors'] as $message) {
+                $errors[$sKey] = $message;
+            }
+
+            if ($result['value'] !== null) {
+                $providedStays[$inviteeId] = $result['value'];
+            }
+        }
+
         foreach ($rawEvents ?? [] as $rawEvent) {
             $eventId = is_array($rawEvent) ? (int) ($rawEvent['event_id'] ?? 0) : 0;
             $entry   = $eventId > 0 ? $bundle->entry($eventId) : null;
@@ -222,7 +274,7 @@ class RsvpBundleController extends AbstractApiController
 
             $event  = $entry['event'];
             $flow   = $entry['flow'];
-            $access = RsvpBundle::access($flow);
+            $access = $bundle->accessFor($entry);
 
             if ($access === RsvpBundle::ACCESS_NOT_OPEN) {
                 $errors[$key] = sprintf('RSVPs for %s are not open yet.', $event->name);
@@ -322,6 +374,10 @@ class RsvpBundleController extends AbstractApiController
                     }
                 }
 
+                if (!$wasAttending && !array_key_exists('dietary_notes', $rawMember)) {
+                    $errors[$mKey . '.dietary_notes'] = sprintf('Add any dietary needs for %s, or say there are none.', $name);
+                }
+
                 if (array_key_exists('dietary_notes', $rawMember)) {
                     $notes = sanitize_textarea_field((string) $rawMember['dietary_notes']);
                     if (mb_strlen($notes) > self::DIETARY_NOTES_MAX) {
@@ -358,7 +414,11 @@ class RsvpBundleController extends AbstractApiController
                     static fn(string $s): bool => $s === InvitationGroup::RSVP_ATTENDING
                 ));
                 $needsChoice = false;
+                $isStayEvent = $stayEntry !== null && $stayEntry['event']->id === $event->id;
                 foreach ($attendingAfter as $id) {
+                    if ($isStayEvent && (isset($providedStays[$id]) || isset($bundle->stays[$id]))) {
+                        continue; // answered by the person's own stay
+                    }
                     if (!isset($current[$id]) || $current[$id]->rsvpStatus !== InvitationGroup::RSVP_ATTENDING || $current[$id]->lodgingConfirmedAt === null) {
                         $needsChoice = true;
                     }
@@ -397,7 +457,7 @@ class RsvpBundleController extends AbstractApiController
             if (mb_strlen($notes) > self::RSVP_NOTES_MAX) {
                 $errors['rsvp_notes'] = sprintf('Your note can be at most %d characters.', self::RSVP_NOTES_MAX);
                 $notes = null;
-            } elseif (RsvpBundle::access($bundle->rootFlow()) === RsvpBundle::ACCESS_CLOSED && $notes !== $bundle->rootGroup->rsvpNotes) {
+            } elseif ($bundle->accessFor($bundle->entries[0]) === RsvpBundle::ACCESS_CLOSED && $notes !== $bundle->rootGroup->rsvpNotes) {
                 $errors['rsvp_notes'] = 'RSVPs have closed, so your note can no longer change.';
                 $notes = null;
             } elseif ($notes === $bundle->rootGroup->rsvpNotes) {
@@ -415,7 +475,6 @@ class RsvpBundleController extends AbstractApiController
             }
         }
 
-        $rootMemberIds = array_map(static fn(Invitee $m): int => $m->id, $bundle->members());
         $window        = $bundle->arrivalWindow();
         $arrivals      = [];
         $rawArrivals   = $input['arrivals'];
@@ -449,15 +508,42 @@ class RsvpBundleController extends AbstractApiController
             }
         }
 
-        // Arrival only means something for people coming to something: it is
-        // cleared for anyone not attending any event after this save.
+        $names = [];
+        foreach ($bundle->members() as $m) {
+            $names[$m->id] = $m->firstName !== '' ? $m->firstName : 'this guest';
+        }
+
+        $stays = [];
         foreach ($rootMemberIds as $id) {
-            if (!isset($attendingAnything[$id]) && (isset($arrivals[$id]) || isset($bundle->arrivals[$id]))) {
-                $arrivals[$id] = ['status' => RsvpArrival::STATUS_UNANSWERED, 'date' => null, 'time' => null];
+            // Arrival and stay only mean something for people coming to
+            // something: they are cleared for anyone attending nothing.
+            if (!isset($attendingAnything[$id])) {
+                if (isset($arrivals[$id]) || isset($bundle->arrivals[$id])) {
+                    $arrivals[$id] = ['status' => RsvpArrival::STATUS_UNANSWERED, 'date' => null, 'time' => null];
+                }
+                if (isset($providedStays[$id]) || isset($bundle->stays[$id])) {
+                    $stays[$id] = null;
+                }
+                continue;
+            }
+
+            // Required for everyone attending: an arrival answer…
+            $arrival = $arrivals[$id] ?? null;
+            if ($arrival !== null ? $arrival['status'] === RsvpArrival::STATUS_UNANSWERED : !isset($bundle->arrivals[$id])) {
+                $errors['arrivals.' . $id] ??= sprintf('Add when %s will arrive, or choose "Not sure when yet".', $names[$id]);
+            }
+
+            // …and, when the invitation offers lodging, where they'll stay.
+            if ($stayEntry !== null) {
+                if (isset($providedStays[$id])) {
+                    $stays[$id] = $providedStays[$id];
+                } elseif (!isset($bundle->stays[$id]) && !isset($errors['stays.' . $id])) {
+                    $errors['stays.' . $id] = sprintf('Choose where %s will stay, or "Prefer not to disclose".', $names[$id]);
+                }
             }
         }
 
-        return ['errors' => $errors, 'members' => $members, 'lodging' => $lodging, 'arrivals' => $arrivals, 'notes' => $notes];
+        return ['errors' => $errors, 'members' => $members, 'lodging' => $lodging, 'arrivals' => $arrivals, 'notes' => $notes, 'stays' => $stays];
     }
 
     // ── Writing ──────────────────────────────────────────────────────────────
@@ -504,6 +590,62 @@ class RsvpBundleController extends AbstractApiController
             if (!RsvpArrival::save($bundle->rootEvent->id, $bundle->rootGroup->id, (int) $inviteeId, $value, $timezone)) {
                 return false;
             }
+        }
+
+        return $this->applyStays($bundle, $plan['stays']);
+    }
+
+    /**
+     * Saves per-person stays and mirrors them onto the lodging event's member
+     * rows (lodging_id / other / undisclosed / confirmed), so EIM's lodging
+     * requirement, admin views and exports see each person's own choice. The
+     * group's lodging notes summarise any "Other" descriptions.
+     *
+     * @param array<int, ?array{choice: string, lodging_id: ?int, details: string}> $stays null = clear.
+     */
+    private function applyStays(RsvpBundle $bundle, array $stays): bool
+    {
+        $stayEntry = $bundle->stayEntry();
+
+        foreach ($stays as $inviteeId => $value) {
+            $ok = $value === null
+                ? RsvpStay::delete($bundle->rootGroup->id, (int) $inviteeId)
+                : RsvpStay::save($bundle->rootEvent->id, $bundle->rootGroup->id, (int) $inviteeId, (int) $stayEntry['event']->id, $value);
+
+            if (!$ok) {
+                return false;
+            }
+        }
+
+        if ($stayEntry === null) {
+            return true;
+        }
+
+        $current = RsvpStay::forGroup($bundle->rootGroup->id);
+        $group   = InvitationGroup::find($stayEntry['group']->id);
+        $others  = [];
+
+        foreach (($group?->getMembers() ?? []) as $member) {
+            $stay = $current[$member->id] ?? null;
+
+            if ($member->rsvpStatus !== InvitationGroup::RSVP_ATTENDING || $stay === null) {
+                continue;
+            }
+
+            if (!InvitationGroup::updateMemberRsvp($stayEntry['group']->id, $member->id, $member->rsvpStatus, $stay->memberLodgingExtras())) {
+                return false;
+            }
+
+            if ($stay->choice === RsvpStay::CHOICE_OTHER && $stay->details !== '') {
+                $others[$member->id] = trim($member->firstName) . ': ' . $stay->details;
+            }
+        }
+
+        if ($stays !== []) {
+            $details = array_unique(array_map(static fn(string $o): string => substr($o, strpos($o, ': ') + 2), $others));
+            $summary = count($details) === 1 ? reset($details) : implode('; ', $others);
+
+            return InvitationGroup::updateLodgingDetails($stayEntry['group']->id, null, mb_substr($summary, 0, self::LODGING_NOTES_MAX));
         }
 
         return true;
@@ -567,6 +709,13 @@ class RsvpBundleController extends AbstractApiController
             return false;
         }
 
+        foreach ($plan['stays'] as $inviteeId => $value) {
+            $stored = $fresh->stays[(int) $inviteeId] ?? null;
+            if ($value === null ? $stored !== null : ($stored === null || $stored->choice !== $value['choice'] || $stored->lodgingId !== $value['lodging_id'] || $stored->details !== $value['details'])) {
+                return false;
+            }
+        }
+
         foreach ($plan['arrivals'] as $inviteeId => $value) {
             $stored = RsvpArrival::payload($fresh->arrivals[(int) $inviteeId] ?? null, '');
             if ($stored['status'] !== $value['status'] || $stored['date'] !== $value['date'] || $stored['time'] !== $value['time']) {
@@ -614,7 +763,9 @@ class RsvpBundleController extends AbstractApiController
         }
 
         $attending = array_flip($bundle->attendingInviteeIds());
-        $events    = array_map(fn(array $entry): array => $this->eventPayload($entry), $bundle->entries);
+        // Shown in date/time order; each event says whether it is the parent.
+        $events    = array_map(fn(array $entry): array => $this->eventPayload($bundle, $entry), $bundle->chronologicalEntries());
+        $stayEntry = $bundle->stayEntry();
         $anyWritable = false;
         foreach ($events as $event) {
             $anyWritable = $anyWritable || in_array($event['access'], [RsvpBundle::ACCESS_OPEN, RsvpBundle::ACCESS_ATTENDANCE_LOCKED], true);
@@ -639,6 +790,7 @@ class RsvpBundleController extends AbstractApiController
                 'dietary_notes' => self::DIETARY_NOTES_MAX,
                 'rsvp_notes'    => self::RSVP_NOTES_MAX,
                 'lodging_notes' => self::LODGING_NOTES_MAX,
+                'stay_details'  => RsvpStay::DETAILS_MAX,
                 'message'       => self::MESSAGE_MAX,
             ],
             'invitation' => [
@@ -658,7 +810,22 @@ class RsvpBundleController extends AbstractApiController
                 'sort_order'   => $m->sortOrder,
                 'is_attending_any' => isset($attending[$m->id]),
                 'arrival'      => RsvpArrival::payload($bundle->arrivals[$m->id] ?? null, $timezone),
+                'stay'         => isset($bundle->stays[$m->id])
+                    ? ['choice' => $bundle->stays[$m->id]->choiceKey(), 'details' => $bundle->stays[$m->id]->details]
+                    : null,
             ], $bundle->members()),
+            // The per-person "where will you stay" question, or null when no
+            // event in the family offers lodging.
+            'stay' => $stayEntry !== null ? [
+                'event_id' => $stayEntry['event']->id,
+                'options'  => array_map(static fn(EventLodging $l): array => [
+                    'id'          => $l->id,
+                    'name'        => $l->name,
+                    'address'     => $l->formattedAddress(),
+                    'booking_url' => $l->bookingUrl,
+                    'notes'       => $l->notes,
+                ], EventLodging::forEvent($stayEntry['event']->id)),
+            ] : null,
             'events'             => $events,
             'missing'            => $bundle->missing(),
             'unavailable_events' => array_map(static fn($e): array => ['event_id' => $e->id, 'name' => $e->name], $bundle->unavailable),
@@ -669,11 +836,14 @@ class RsvpBundleController extends AbstractApiController
      * @param array{event: \EventsInviteManager\Models\Event, group: InvitationGroup, flow: \EventsInviteManager\Services\RsvpFlowResult, is_root: bool} $entry
      * @return array<string,mixed>
      */
-    private function eventPayload(array $entry): array
+    private function eventPayload(RsvpBundle $bundle, array $entry): array
     {
-        $event = $entry['event'];
-        $group = $entry['group'];
-        $flow  = $entry['flow'];
+        $event  = $entry['event'];
+        $group  = $entry['group'];
+        $flow   = $entry['flow'];
+        $access = $bundle->accessFor($entry);
+        // Every event follows the parent's RSVP window in the combined RSVP.
+        $window = $bundle->rootFlow();
 
         $food     = $flow->requiresFood ? MenuItem::forEventByType($event->id, MenuItem::TYPE_FOOD) : [];
         $beverage = $flow->requiresBeverage ? MenuItem::forEventByType($event->id, MenuItem::TYPE_BEVERAGE) : [];
@@ -696,11 +866,11 @@ class RsvpBundleController extends AbstractApiController
             'venue'                => $event->venueId ? $this->venuePayload($event->venueId) : null,
             'next_action'          => $flow->nextAction,
             'is_complete'          => $flow->isComplete(),
-            'access'               => RsvpBundle::access($flow),
-            'rsvp_start_datetime'  => $event->rsvpStartDatetime,
-            'rsvp_start_pending'   => $flow->rsvpStartPending,
-            'rsvp_deadline'        => $event->rsvpDeadline,
-            'rsvp_deadline_passed' => $flow->rsvpDeadlinePassed,
+            'access'               => $access,
+            'rsvp_start_datetime'  => $bundle->rootEvent->rsvpStartDatetime,
+            'rsvp_start_pending'   => $window->rsvpStartPending,
+            'rsvp_deadline'        => $bundle->rootEvent->rsvpDeadline,
+            'rsvp_deadline_passed' => $window->rsvpDeadlinePassed,
             'requires_food'        => $flow->requiresFood,
             'requires_beverage'    => $flow->requiresBeverage,
             'requires_lodging'     => $flow->requiresLodging,

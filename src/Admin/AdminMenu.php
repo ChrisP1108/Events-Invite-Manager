@@ -349,6 +349,7 @@ final class AdminMenu
             ]);
             if ($action === 'edit') {
                 wp_enqueue_media();
+                wp_enqueue_script('eim-admin-file-attachments', EIM_PLUGIN_URL . 'assets/js/admin-file-attachments.js', [], EIM_VERSION, true);
                 wp_enqueue_script('eim-admin-vendors', EIM_PLUGIN_URL . 'assets/js/admin-vendors.js', [], EIM_VERSION, true);
                 wp_localize_script('eim-admin-vendors', 'eimVendorsAdmin', [
                     'suggestNonce' => wp_create_nonce('eim_suggest_vendors_nonce'),
@@ -370,6 +371,7 @@ final class AdminMenu
             ]);
             if (in_array($action, ['add', 'edit'], true)) {
                 wp_enqueue_media();
+                wp_enqueue_script('eim-admin-file-attachments', EIM_PLUGIN_URL . 'assets/js/admin-file-attachments.js', [], EIM_VERSION, true);
                 wp_enqueue_script('eim-admin-vendors', EIM_PLUGIN_URL . 'assets/js/admin-vendors.js', [], EIM_VERSION, true);
                 wp_localize_script('eim-admin-vendors', 'eimVendorsAdmin', [
                     'suggestNonce' => wp_create_nonce('eim_suggest_vendors_nonce'),
@@ -556,6 +558,10 @@ final class AdminMenu
         }
 
         if ($tab === self::TAB_EVENTS && $action === 'edit') {
+            // Note "Files" field (Media Library picker).
+            wp_enqueue_media();
+            wp_enqueue_script('eim-admin-file-attachments', EIM_PLUGIN_URL . 'assets/js/admin-file-attachments.js', [], EIM_VERSION, true);
+
             wp_enqueue_script('eim-admin-event-notes', EIM_PLUGIN_URL . 'assets/js/admin-event-notes.js', ['eim-admin-pagination'], EIM_VERSION, true);
             wp_localize_script('eim-admin-event-notes', 'eimEventNotesAdmin', [
                 'searchNonce' => wp_create_nonce('eim_search_event_notes_nonce'),

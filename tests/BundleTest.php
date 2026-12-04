@@ -24,6 +24,9 @@ final class BundleTest extends TestCase
 
         $bundle = $this->bundle($inv['code']);
         $this->assertSame(3, count($bundle['events']), 'parent + 2 children');
+        // Date/time order: child 1 (Jun 12 01:00 UTC), the ceremony (Jun 12 17:15 UTC), child 2 (Jun 13).
+        $this->assertSame([$f['children'][0], $f['parent'], $f['children'][1]], array_column($bundle['events'], 'event_id'), 'earliest first');
+        $this->assertSame([false, true, false], array_column($bundle['events'], 'is_parent'));
         $this->assertFalse($bundle['is_complete']);
         $this->assertSame(1, count($bundle['members']));
         $this->assertFalse(isset($bundle['members'][0]['email']), 'no contact details in the bundle');
@@ -157,8 +160,11 @@ final class BundleTest extends TestCase
         // Unknown, then cleared.
         $this->save($inv['code'], ['arrivals' => [['invitee_id' => $hal, 'status' => 'unknown', 'date' => '2027-06-11']]]);
         $this->assertSame(['unknown', null], [array_column($this->bundle($inv['code'])['members'], null, 'invitee_id')[$hal]['arrival']['status'], array_column($this->bundle($inv['code'])['members'], null, 'invitee_id')[$hal]['arrival']['date']]);
-        $this->save($inv['code'], ['arrivals' => [['invitee_id' => $hal, 'status' => 'unanswered']]]);
-        $this->assertSame('unanswered', array_column($this->bundle($inv['code'])['members'], null, 'invitee_id')[$hal]['arrival']['status']);
+        // Arrival is required for attending guests, so it can be changed but not cleared.
+        $cleared = $this->save($inv['code'], ['arrivals' => [['invitee_id' => $hal, 'status' => 'unanswered']]]);
+        $this->assertSame(422, $cleared['status']);
+        $this->assertArrayHasKey("arrivals.{$hal}", $cleared['data']['errors']);
+        $this->assertSame('unknown', array_column($this->bundle($inv['code'])['members'], null, 'invitee_id')[$hal]['arrival']['status']);
 
         // Validation.
         foreach ([
@@ -292,25 +298,29 @@ final class BundleTest extends TestCase
             ['event_id' => $f['children'][0], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'attending']]],
         ];
 
-        $need = $this->save($inv['code'], ['events' => $events('attending')]);
+        $need = $this->save($inv['code'], ['events' => $events('attending'), 'arrivals' => [['invitee_id' => $id, 'status' => 'unknown']]], true, true);
         $this->assertSame(422, $need['status']);
-        $this->assertArrayHasKey("events.{$f['parent']}.lodging", $need['data']['errors']);
+        $this->assertArrayHasKey("stays.{$id}", $need['data']['errors'], 'a stay is required for everyone attending');
 
-        $ok = $this->save($inv['code'], ['events' => $events('attending', ['lodging_id' => $f['lodging'], 'lodging_booked' => true])]);
+        // The per-event lodging fields still work for API callers.
+        $ok = $this->save($inv['code'], ['events' => $events('attending', ['lodging_id' => $f['lodging'], 'lodging_booked' => true]), 'stays' => [['invitee_id' => $id, 'choice' => 'lodging:' . $f['lodging']]]]);
         $this->assertSame(200, $ok['status'], wp_json_encode($ok['data']));
         $this->assertTrue($ok['data']['is_complete']);
         $this->assertTrue(self::event($ok['data'], $f['parent'])['lodging_booked']);
         $this->assertSame($f['lodging'], self::eventMembers($ok['data'], $f['parent'])[$id]['lodging_id']);
 
-        // Declining the ceremony (the lodging event) while attending the child needs no lodging.
+        // Declining the ceremony (the lodging event) but attending the child:
+        // still asked where they'll stay, once, for the whole celebration.
         $f2   = $this->fx->family(['children' => 1, 'lodging' => true]);
         $inv2 = $this->fx->invitation($f2['parent'], ['Pam']);
+        $pam  = $inv2['members'][0];
         $r    = $this->save($inv2['code'], ['events' => [
-            ['event_id' => $f2['parent'], 'members' => [['invitee_id' => $inv2['members'][0], 'rsvp_status' => 'declined']]],
-            ['event_id' => $f2['children'][0], 'members' => [['invitee_id' => $inv2['members'][0], 'rsvp_status' => 'attending']]],
-        ]]);
-        $this->assertSame(200, $r['status']);
+            ['event_id' => $f2['parent'], 'members' => [['invitee_id' => $pam, 'rsvp_status' => 'declined']]],
+            ['event_id' => $f2['children'][0], 'members' => [['invitee_id' => $pam, 'rsvp_status' => 'attending', 'dietary_notes' => '']]],
+        ], 'arrivals' => [['invitee_id' => $pam, 'status' => 'unknown']], 'stays' => [['invitee_id' => $pam, 'choice' => 'other', 'details' => 'Staying with family']]], true, true);
+        $this->assertSame(200, $r['status'], wp_json_encode($r['data']));
         $this->assertTrue($r['data']['is_complete']);
+        $this->assertSame(['choice' => 'other', 'details' => 'Staying with family'], array_column($r['data']['members'], null, 'invitee_id')[$pam]['stay']);
     }
 
     // ── Windows, concurrency, authorisation ─────────────────────────────────
@@ -327,25 +337,36 @@ final class BundleTest extends TestCase
         $this->assertTrue($r['data']['rsvp_start_pending']);
         $this->assertSame('not-open', self::event($this->bundle($inv['code']), $f['parent'])['access']);
 
-        // One child's deadline has passed while unanswered: that event is closed, the rest still open.
+        // Children follow the parent's window: a child whose own window differs
+        // is still open while the parent is.
         $f2   = $this->fx->family(['children' => 2, 'childDeadline' => $past]);
         $inv2 = $this->fx->invitation($f2['parent'], ['Rae']);
         $id   = $inv2['members'][0];
-        $b    = $this->bundle($inv2['code']);
-        $this->assertSame('closed', self::event($b, $f2['children'][0])['access']);
-        $this->assertSame('open', self::event($b, $f2['parent'])['access']);
-        $closed = $this->save($inv2['code'], ['events' => [['event_id' => $f2['children'][0], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'attending']]]]]);
+        global $wpdb;
+        $wpdb->update(DatabaseManager::eventsTable(), ['rsvp_start_datetime' => gmdate('Y-m-d H:i:s', time() + DAY_IN_SECONDS)], ['id' => $f2['children'][1]]);
+        $b = $this->bundle($inv2['code']);
+        $this->assertSame('open', self::event($b, $f2['children'][0])['access'], 'own deadline passed, parent open');
+        $this->assertSame('open', self::event($b, $f2['children'][1])['access'], 'own start in the future, parent open');
+        $open = $this->save($inv2['code'], ['events' => [
+            ['event_id' => $f2['children'][0], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'attending']]],
+            ['event_id' => $f2['children'][1], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'declined']]],
+        ]]);
+        $this->assertSame(200, $open['status'], wp_json_encode($open['data']));
+        $this->assertFalse($open['data']['is_complete'], 'the parent is still unanswered');
+
+        // The parent's deadline closes every unanswered event.
+        $wpdb->update(DatabaseManager::eventsTable(), ['rsvp_deadline' => $past], ['id' => $f2['parent']]);
+        $b = $this->bundle($inv2['code']);
+        $this->assertSame('closed', self::event($b, $f2['parent'])['access']);
+        $this->assertSame('attendance-locked', self::event($b, $f2['children'][0])['access'], 'answered before the deadline');
+        $closed = $this->save($inv2['code'], ['events' => [['event_id' => $f2['parent'], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'attending']]]]]);
         $this->assertSame(422, $closed['status']);
-        $this->assertArrayHasKey("events.{$f2['children'][0]}", $closed['data']['errors']);
-        $open = $this->save($inv2['code'], ['events' => [['event_id' => $f2['parent'], 'members' => [['invitee_id' => $id, 'rsvp_status' => 'attending']]]]]);
-        $this->assertSame(200, $open['status']);
-        $this->assertFalse($open['data']['is_complete'], 'the closed, unanswered event keeps it incomplete');
+        $this->assertArrayHasKey("events.{$f2['parent']}", $closed['data']['errors']);
 
         // After the deadline with everyone answered, attendance is locked but notes still change.
         $f3   = $this->fx->family(['children' => 0]);
         $inv3 = $this->fx->invitation($f3['parent'], ['Sam']);
         $this->save($inv3['code'], ['events' => [['event_id' => $f3['parent'], 'members' => [['invitee_id' => $inv3['members'][0], 'rsvp_status' => 'attending']]]]]);
-        global $wpdb;
         $wpdb->update(DatabaseManager::eventsTable(), ['rsvp_deadline' => $past], ['id' => $f3['parent']]);
         $locked = $this->save($inv3['code'], ['events' => [['event_id' => $f3['parent'], 'members' => [['invitee_id' => $inv3['members'][0], 'rsvp_status' => 'declined']]]]]);
         $this->assertSame(422, $locked['status']);
@@ -391,6 +412,75 @@ final class BundleTest extends TestCase
 
         $this->assertSame('pending', self::eventMembers($this->bundle($yours['code']), $f['parent'])[$yours['members'][0]]['rsvp_status']);
         $this->assertSame(404, $this->rest('GET', 'rsvp-bundle', ['confirmation_code' => 'NOTAREALCODE0000'])['status']);
+    }
+
+    // ── Required answers and per-person stays ────────────────────────────────
+
+    public function testArrivalDietaryAndStayAreRequiredForAttendingGuests(): void
+    {
+        $f   = $this->fx->family(['children' => 1, 'lodging' => true]);
+        $inv = $this->fx->invitation($f['parent'], ['Una', 'Vic']);
+        [$una, $vic] = $inv['members'];
+        $events = [
+            ['event_id' => $f['parent'], 'members' => [['invitee_id' => $una, 'rsvp_status' => 'attending'], ['invitee_id' => $vic, 'rsvp_status' => 'declined']]],
+            ['event_id' => $f['children'][0], 'members' => [['invitee_id' => $una, 'rsvp_status' => 'declined'], ['invitee_id' => $vic, 'rsvp_status' => 'declined']]],
+        ];
+
+        $r = $this->save($inv['code'], ['events' => $events], true, true);
+        $this->assertSame(422, $r['status']);
+        $this->assertArrayHasKey("events.{$f['parent']}.members.{$una}.dietary_notes", $r['data']['errors']);
+        $this->assertArrayHasKey("arrivals.{$una}", $r['data']['errors']);
+        $this->assertArrayHasKey("stays.{$una}", $r['data']['errors']);
+        $this->assertFalse(isset($r['data']['errors']["arrivals.{$vic}"]), 'not asked of guests attending nothing');
+
+        // "unanswered" is not an answer for someone attending.
+        $events[0]['members'][0]['dietary_notes'] = '';
+        $r = $this->save($inv['code'], ['events' => $events, 'arrivals' => [['invitee_id' => $una, 'status' => 'unanswered']], 'stays' => [['invitee_id' => $una, 'choice' => 'undisclosed']]], true, true);
+        $this->assertArrayHasKey("arrivals.{$una}", $r['data']['errors']);
+
+        $r = $this->save($inv['code'], ['events' => $events, 'arrivals' => [['invitee_id' => $una, 'status' => 'date', 'date' => '2027-06-11']], 'stays' => [['invitee_id' => $una, 'choice' => 'undisclosed']]], true, true);
+        $this->assertSame(200, $r['status'], wp_json_encode($r['data']));
+
+        // Once answered, later edits don't have to resend them.
+        $r = $this->save($inv['code'], ['rsvp_notes' => 'Thanks!'], true, true);
+        $this->assertSame(200, $r['status'], wp_json_encode($r['data']));
+    }
+
+    public function testEachGuestCanStaySomewhereDifferent(): void
+    {
+        global $wpdb;
+
+        $f     = $this->fx->family(['children' => 1, 'lodging' => true]);
+        $inv   = $this->fx->invitation($f['parent'], ['Wyn', 'Xan', 'Yul']);
+        [$wyn, $xan, $yul] = $inv['members'];
+        $attendAll = fn(array $ids) => array_map(fn(int $e) => ['event_id' => $e, 'members' => array_map(fn(int $id) => ['invitee_id' => $id, 'rsvp_status' => in_array($id, $ids, true) ? 'attending' : 'declined'], $inv['members'])], [$f['parent'], $f['children'][0]]);
+
+        $this->assertSame($f['parent'], $this->bundle($inv['code'])['stay']['event_id']);
+
+        $r = $this->save($inv['code'], ['events' => $attendAll([$wyn, $xan, $yul]), 'stays' => [
+            ['invitee_id' => $wyn, 'choice' => 'lodging:' . $f['lodging']],
+            ['invitee_id' => $xan, 'choice' => 'other', 'details' => 'Airbnb on Main St'],
+            ['invitee_id' => $yul, 'choice' => 'undisclosed'],
+        ]]);
+        $this->assertSame(200, $r['status'], wp_json_encode($r['data']));
+        $this->assertTrue($r['data']['is_complete']);
+
+        $members = self::eventMembers($r['data'], $f['parent']);
+        $this->assertSame($f['lodging'], $members[$wyn]['lodging_id'], 'mirrored onto the lodging event per person');
+        $this->assertTrue($members[$xan]['lodging_is_other']);
+        $this->assertTrue($members[$yul]['lodging_undisclosed']);
+        $this->assertSame('Airbnb on Main St', self::event($r['data'], $f['parent'])['lodging_notes']);
+
+        // Invalid choices are refused.
+        $bad = $this->save($inv['code'], ['stays' => [['invitee_id' => $wyn, 'choice' => 'lodging:999999']]]);
+        $this->assertSame(422, $bad['status']);
+        $this->assertArrayHasKey("stays.{$wyn}", $bad['data']['errors']);
+
+        // Declining everything clears the stay.
+        $this->save($inv['code'], ['events' => $attendAll([$wyn, $xan])]);
+        $this->assertSame(null, array_column($this->bundle($inv['code'])['members'], null, 'invitee_id')[$yul]['stay']);
+        $rows = (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM ' . DatabaseManager::rsvpStaysTable() . ' WHERE invitation_group_id = %d', $inv['group']));
+        $this->assertSame(2, $rows);
     }
 
     // ── Compatibility ────────────────────────────────────────────────────────

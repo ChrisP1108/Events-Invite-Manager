@@ -17,7 +17,8 @@ if (!defined('ABSPATH')) exit;
  * Notes tab manages notes for the parent and all of its child events, so a
  * note can be about the master event or a specific child. Categories are
  * assigned through the shared eim_category_map pivot with entity_type
- * CATEGORY_ENTITY.
+ * CATEGORY_ENTITY. Files (PDFs, images) are attached through FileAttachment
+ * with entity type FileAttachment::ENTITY_EVENT_NOTE.
  *
  * created_at and updated_at are stored in UTC ('Y-m-d H:i:s').
  */
@@ -301,7 +302,7 @@ final class EventNote
         return true;
     }
 
-    /** Deletes a note and its category assignments. */
+    /** Deletes a note, its category assignments and its file links (not the files). */
     public static function delete(int $id): bool
     {
         global $wpdb;
@@ -314,6 +315,7 @@ final class EventNote
         }
 
         Category::syncToEntity(self::CATEGORY_ENTITY, $id, []);
+        FileAttachment::deleteForEntity(FileAttachment::ENTITY_EVENT_NOTE, $id);
 
         if ($snapshot !== null) {
             EimChangeEvent::dispatch(EimChangeEvent::TYPE_EVENT_NOTE, EimChangeEvent::DELETED, $snapshot);
@@ -339,6 +341,7 @@ final class EventNote
 
         foreach ($ids as $id) {
             Category::syncToEntity(self::CATEGORY_ENTITY, $id, []);
+            FileAttachment::deleteForEntity(FileAttachment::ENTITY_EVENT_NOTE, $id);
         }
 
         $wpdb->delete($table, ['event_id' => $eventId], ['%d']);

@@ -13,6 +13,7 @@ use EventsInviteManager\Models\BudgetLineItem;
 use EventsInviteManager\Models\BudgetPlan;
 use EventsInviteManager\Models\Category;
 use EventsInviteManager\Models\Event;
+use EventsInviteManager\Models\FileAttachment;
 use EventsInviteManager\Models\MenuItem;
 use EventsInviteManager\Models\Vendor;
 
@@ -27,6 +28,9 @@ use EventsInviteManager\Models\Vendor;
  */
 final class BudgetPage extends AbstractAdminPage
 {
+    /** Help text under a budget item's Files field. */
+    public const BUDGET_FILES_HELP = 'Files belong to the library item, so every budget plan that uses it shows them.';
+
     /**
      * AJAX: searches line items within a single budget plan.
      *
@@ -331,17 +335,25 @@ final class BudgetPage extends AbstractAdminPage
             'image_attachment_id'  => $this->sanitizeLineItemImageAttachmentId((int) ($_POST['image_attachment_id'] ?? 0)),
         ];
 
+        $fileIds = $this->postedFileIds();
+
         if ($itemId > 0) {
             BudgetLineItem::update($itemId, $data);
-            // Sync categories to the global item so they're shared across all plans.
+            // Sync categories and files to the global item so they're shared across all plans.
             // $existing is guaranteed non-null here — validated and redirected-on-null above.
             if ($existing !== null && $existing->globalItemId > 0) {
                 Category::syncToEntity('budget_item', $existing->globalItemId, $categoryIds);
+                if ($fileIds !== null) {
+                    FileAttachment::sync(FileAttachment::ENTITY_BUDGET_ITEM, $existing->globalItemId, $fileIds);
+                }
             }
         } else {
             $newItem = BudgetLineItem::create($data);
             if ($newItem && $newItem->globalItemId > 0) {
                 Category::syncToEntity('budget_item', $newItem->globalItemId, $categoryIds);
+                if ($fileIds !== null) {
+                    FileAttachment::sync(FileAttachment::ENTITY_BUDGET_ITEM, $newItem->globalItemId, $fileIds);
+                }
             }
         }
 
@@ -440,6 +452,7 @@ final class BudgetPage extends AbstractAdminPage
         $items      = BudgetLineItem::searchForPlan($planId, '', 'sort_order', 'asc');
         $events     = $plan->events();
         $vendorMap  = $this->buildVendorMapForItems($items);
+        $filesMap   = $this->buildFilesMapForItems($items);
 
         $filename = sanitize_file_name('budget-plan-' . $planId . '-' . $plan->name . '-export.csv');
         header('Content-Type: text/csv; charset=utf-8');
@@ -476,7 +489,7 @@ final class BudgetPage extends AbstractAdminPage
         fputcsv($out, [
             'Label', 'Vendor ID', 'Vendor Name', 'Quantity', 'Quantity Mode',
             'Unit Cost', 'Total Override', 'Estimated Cost',
-            'Paid Amount', 'Remaining', 'Payment Deadline', 'Notes',
+            'Paid Amount', 'Remaining', 'Payment Deadline', 'Notes', 'Files',
         ]);
         foreach ($items as $item) {
             $v = $item->vendorId ? ($vendorMap[$item->vendorId] ?? null) : null;
@@ -493,6 +506,7 @@ final class BudgetPage extends AbstractAdminPage
                 '$' . number_format(max(0, $item->estimatedCents() - $item->paidAmountCents) / 100, 2),
                 $item->paymentDeadline ?? '',
                 $item->notes ?? '',
+                implode("\n", array_map(static fn(array $f): string => (string) $f['url'], $filesMap[$item->globalItemId] ?? [])),
             ]);
         }
 
@@ -516,6 +530,7 @@ final class BudgetPage extends AbstractAdminPage
         $items     = BudgetLineItem::searchForPlan($planId, '', 'sort_order', 'asc');
         $events    = $plan->events();
         $vendorMap = $this->buildVendorMapForItems($items);
+        $filesMap  = $this->buildFilesMapForItems($items);
 
         $payload = [
             'exported_at' => current_time('mysql'),
@@ -562,6 +577,7 @@ final class BudgetPage extends AbstractAdminPage
                 'remaining_cents'       => max(0, $i->estimatedCents() - $i->paidAmountCents),
                 'payment_deadline'      => $i->paymentDeadline ?: null,
                 'notes'                 => $i->notes ?: null,
+                'files'                 => FileAttachment::exportRows($filesMap[$i->globalItemId] ?? []),
             ], $items),
         ];
 
@@ -595,6 +611,20 @@ final class BudgetPage extends AbstractAdminPage
             $map[(int) $id] = $vendor;
         }
         return $map;
+    }
+
+    /**
+     * Builds a [global_item_id => describe() rows] map of files for a set of line items.
+     *
+     * @param BudgetLineItem[] $items
+     * @return array<int,array<int,array<string,mixed>>>
+     */
+    private function buildFilesMapForItems(array $items): array
+    {
+        return FileAttachment::describeForMany(
+            FileAttachment::ENTITY_BUDGET_ITEM,
+            array_map(static fn(BudgetLineItem $i): int => $i->globalItemId, $items)
+        );
     }
 
     // =========================================================================
@@ -1349,6 +1379,10 @@ final class BudgetPage extends AbstractAdminPage
                             <p class="description" style="margin-top:6px;">Optional. Choose an image from the WordPress Media Library.</p>
                         </td>
                     </tr>
+                    <tr>
+                        <th scope="row">Files</th>
+                        <td><?= $this->filesFieldMarkup('eim-li-files', [], self::BUDGET_FILES_HELP); ?></td>
+                    </tr>
                 </table>
 
                 <?php submit_button('Add Line Item', 'primary', 'submit', false, ['id' => 'eim-li-submit']); ?>
@@ -1619,6 +1653,7 @@ final class BudgetPage extends AbstractAdminPage
         $globalIds  = array_values(array_filter(array_map(static fn(BudgetLineItem $i) => $i->globalItemId > 0 ? $i->globalItemId : null, $items)));
         $catsByGlobal = $globalIds ? Category::forEntities('budget_item', $globalIds) : [];
         $planCountMap = $globalIds ? BudgetItem::planCountsForIds($globalIds) : [];
+        $filesByGlobal = $globalIds ? FileAttachment::describeForMany(FileAttachment::ENTITY_BUDGET_ITEM, $globalIds) : [];
 
         foreach ($items as $item) {
             $vendor       = $item->vendorId ? ($vendorsMap[$item->vendorId] ?? null) : null;
@@ -1650,6 +1685,7 @@ final class BudgetPage extends AbstractAdminPage
                 : '';
             $imageThumbUrl = $item->imageAttachmentId > 0 ? (wp_get_attachment_image_url($item->imageAttachmentId, 'thumbnail') ?: '') : '';
             $imageFullUrl  = $item->imageAttachmentId > 0 ? (wp_get_attachment_image_url($item->imageAttachmentId, 'full') ?: '') : '';
+            $itemFiles     = $filesByGlobal[$item->globalItemId] ?? [];
             ?>
             <tr<?= $dueSoon ? ' class="eim-pay-due-soon"' : ''; ?>>
                 <td><?= $this->lineItemImageThumbnailMarkup($item->imageAttachmentId, $item->label); ?></td>
@@ -1666,6 +1702,9 @@ final class BudgetPage extends AbstractAdminPage
                     <?php endif; ?>
                     <?php if ($item->notes): ?>
                         <br><span style="color:#999;font-size:11px;font-style:italic;"><?= esc_html(wp_trim_words($item->notes, 8, '…')); ?></span>
+                    <?php endif; ?>
+                    <?php if ($itemFiles): ?>
+                        <br><?= $this->fileLinksMarkup($itemFiles); ?>
                     <?php endif; ?>
                 </td>
                 <td>
@@ -1712,7 +1751,8 @@ final class BudgetPage extends AbstractAdminPage
                        data-image-attachment-id="<?= esc_attr((string) $item->imageAttachmentId); ?>"
                        data-image-thumb-url="<?= esc_attr($imageThumbUrl); ?>"
                        data-image-full-url="<?= esc_attr($imageFullUrl); ?>"
-                       data-image-title="<?= esc_attr($item->label); ?>">Edit</a>
+                       data-image-title="<?= esc_attr($item->label); ?>"
+                       data-files="<?= esc_attr((string) wp_json_encode(array_values($itemFiles))); ?>">Edit</a>
                 </td>
             </tr>
             <?php
@@ -1779,6 +1819,7 @@ final class BudgetPage extends AbstractAdminPage
         $globalIds    = array_values(array_filter(array_map(static fn(BudgetLineItem $i) => $i->globalItemId > 0 ? $i->globalItemId : null, $items)));
         $catsByGlobal = $globalIds ? Category::forEntities('budget_item', $globalIds) : [];
         $planCountMap = $globalIds ? BudgetItem::planCountsForIds($globalIds) : [];
+        $filesByGlobal = $globalIds ? FileAttachment::describeForMany(FileAttachment::ENTITY_BUDGET_ITEM, $globalIds) : [];
 
         foreach ($items as $item) {
             $vendor        = $item->vendorId ? ($vendorsMap[$item->vendorId] ?? null) : null;
@@ -1818,6 +1859,7 @@ final class BudgetPage extends AbstractAdminPage
                 : '';
             $imageThumbUrl = $item->imageAttachmentId > 0 ? (wp_get_attachment_image_url($item->imageAttachmentId, 'thumbnail') ?: '') : '';
             $imageFullUrl  = $item->imageAttachmentId > 0 ? (wp_get_attachment_image_url($item->imageAttachmentId, 'full') ?: '') : '';
+            $itemFiles     = $filesByGlobal[$item->globalItemId] ?? [];
             ?>
             <tr>
                 <?= $this->renderBulkSelectCell('eim-line-items-bulk-form', 'budget-line-items-' . $plan->id, $item->id, $item->label); ?>
@@ -1835,6 +1877,9 @@ final class BudgetPage extends AbstractAdminPage
                     <?php endif; ?>
                     <?php if ($item->notes): ?>
                         <br><span style="color:#999;font-size:11px;font-style:italic;"><?= esc_html(wp_trim_words($item->notes, 8, '…')); ?></span>
+                    <?php endif; ?>
+                    <?php if ($itemFiles): ?>
+                        <br><?= $this->fileLinksMarkup($itemFiles); ?>
                     <?php endif; ?>
                 </td>
                 <td>
@@ -1881,7 +1926,8 @@ final class BudgetPage extends AbstractAdminPage
                        data-image-attachment-id="<?= esc_attr((string) $item->imageAttachmentId); ?>"
                        data-image-thumb-url="<?= esc_attr($imageThumbUrl); ?>"
                        data-image-full-url="<?= esc_attr($imageFullUrl); ?>"
-                       data-image-title="<?= esc_attr($item->label); ?>">Edit</a> |
+                       data-image-title="<?= esc_attr($item->label); ?>"
+                       data-files="<?= esc_attr((string) wp_json_encode(array_values($itemFiles))); ?>">Edit</a> |
                     <a href="<?= esc_url($deleteItemUrl); ?>"
                        onclick="return confirm('Delete line item &ldquo;<?= esc_js($item->label); ?>&rdquo;?');">Delete</a>
                     <?php if ($item->globalItemId > 0): ?>

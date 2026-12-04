@@ -348,6 +348,131 @@ img {
     margin: 0;
 }
 
+/* ---- File attachments (budget items, event notes) ---- */
+
+.eim-files {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 560px;
+}
+
+.eim-files-list {
+    background: #fff;
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    margin: 0;
+}
+
+.eim-files-list[hidden],
+.eim-files-empty[hidden] {
+    display: none;
+}
+
+.eim-files-empty {
+    margin: 0;
+}
+
+.eim-file {
+    align-items: center;
+    display: flex;
+    gap: 10px;
+    margin: 0;
+    padding: 6px 10px;
+}
+
+.eim-file + .eim-file {
+    border-top: 1px solid #f0f0f1;
+}
+
+.eim-file-preview {
+    align-items: center;
+    background: #f6f7f7;
+    border-radius: 3px;
+    color: #646970;
+    display: inline-flex;
+    flex: 0 0 auto;
+    height: 36px;
+    justify-content: center;
+    overflow: hidden;
+    width: 36px;
+}
+
+.eim-file-preview img {
+    height: 100%;
+    object-fit: cover;
+    width: 100%;
+}
+
+.eim-file-preview .dashicons-pdf {
+    color: #b32d2e;
+}
+
+.eim-file-info {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.eim-file-info a {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.eim-file-meta {
+    color: #646970;
+    font-size: 12px;
+}
+
+.eim-file-actions {
+    align-items: center;
+    display: inline-flex;
+    flex: 0 0 auto;
+    gap: 8px;
+}
+
+.eim-file-actions .eim-file-move {
+    font-size: 14px;
+    line-height: 1;
+    text-decoration: none;
+}
+
+.eim-file-actions .eim-file-move:disabled {
+    color: #c3c4c7;
+    cursor: default;
+}
+
+.eim-file-actions .eim-file-remove {
+    color: #b32d2e;
+}
+
+.eim-files-actions {
+    margin: 0;
+}
+
+.eim-files-add .dashicons {
+    font-size: 16px;
+    height: 16px;
+    margin-top: 4px;
+    width: 16px;
+}
+
+.eim-file-links {
+    font-size: 12px;
+}
+
+.eim-file-links .dashicons-paperclip {
+    color: #646970;
+    font-size: 14px;
+    height: 14px;
+    margin-right: 2px;
+    vertical-align: text-bottom;
+    width: 14px;
+}
+
 .eim-li-image-modal-open {
     overflow: hidden;
 }
@@ -878,25 +1003,10 @@ img {
     margin: 0;
 }
 
-.eim-rsvp-notes-cell {
-    vertical-align: top;
-}
-
-.eim-rsvp-notes-preview {
-    color: #1d2327;
-    display: -webkit-box;
-    font-size: 12px;
-    line-height: 1.45;
-    max-height: 4.35em;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
-    white-space: normal;
-}
-
 .eim-rsvp-modal-backdrop {
     align-items: center;
-    background: rgba(0, 0, 0, .38);
+    /* The same dark overlay as the full-size image viewer. */
+    background: rgba(0, 0, 0, 0.72);
     display: flex;
     inset: 0;
     justify-content: center;

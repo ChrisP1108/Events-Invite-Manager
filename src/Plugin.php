@@ -10,6 +10,7 @@ use EventsInviteManager\Admin\AdminMenu;
 use EventsInviteManager\Api\RestController;
 use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Models\Event;
+use EventsInviteManager\Models\FileAttachment;
 use EventsInviteManager\Models\QrCode;
 use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpFlowResolver;
@@ -72,6 +73,12 @@ final class Plugin
 
         add_action('template_redirect',    [$this, 'handleQrConfirmationRedirect']);
         add_action('eim_daily_qr_cleanup', [$this, 'runDailyQrCleanup']);
+
+        // Budget item and event note files point at Media Library attachments;
+        // drop the links when a file is deleted there.
+        add_action('delete_attachment', static function (int $attachmentId): void {
+            FileAttachment::deleteForAttachment($attachmentId);
+        });
     }
 
     /**

@@ -433,7 +433,7 @@ final class AboutPage extends AbstractAdminPage
             [
                 'icon'  => 'dashicons-chart-bar',
                 'title' => 'Budget Tracking',
-                'body'  => 'Plan and track event costs with named budget plans that can span multiple events. Each plan contains categorised line items with vendor, quantity (fixed or per-attending-guest), unit cost, total override, and paid amount. Estimated, paid, and remaining totals are computed and displayed in a summary row. Line items support drag-to-reorder. A separate Budget Line Items library holds reusable global items — label, vendor, unit cost, notes — that can be added to any plan, the same create-once pattern as the vendor and menu item libraries.',
+                'body'  => 'Plan and track event costs with named budget plans that can span multiple events. Each plan contains categorised line items with vendor, quantity (fixed or per-attending-guest), unit cost, total override, and paid amount. Estimated, paid, and remaining totals are computed and displayed in a summary row. Line items support drag-to-reorder. A separate Budget Line Items library holds reusable global items — label, vendor, unit cost, notes, image, and attached files such as invoices, estimates and receipts — that can be added to any plan, the same create-once pattern as the vendor and menu item libraries.',
             ],
             [
                 'icon'  => 'dashicons-download',

@@ -97,14 +97,87 @@ abstract class TestCase
         return $response['data'];
     }
 
-    /** POST /rsvp-bundle with the current revision. */
-    protected function save(string $code, array $body, bool $withRevision = true): array
+    /**
+     * POST /rsvp-bundle with the current revision.
+     *
+     * Unless `$strict`, answers the questions every attending guest must
+     * answer and that a test doesn't care about: dietary needs ("none") for
+     * guests marked attending, and — for guests attending anything after the
+     * save without one — arrival ("not sure yet") and stay ("prefer not to
+     * disclose", when the invitation asks). Pass `$strict = true` to test the
+     * requirements themselves.
+     */
+    protected function save(string $code, array $body, bool $withRevision = true, bool $strict = false): array
     {
+        $current = $this->bundle($code);
+
         if ($withRevision && !array_key_exists('expected_revision', $body)) {
-            $body['expected_revision'] = $this->bundle($code)['revision'];
+            $body['expected_revision'] = $current['revision'];
+        }
+
+        if (!$strict) {
+            $body = $this->withDefaultAnswers($current, $body);
         }
 
         return $this->rest('POST', 'rsvp-bundle', ['confirmation_code' => $code] + $body);
+    }
+
+    private function withDefaultAnswers(array $current, array $body): array
+    {
+        $attending = [];
+
+        foreach ($current['events'] as $event) {
+            foreach ($event['members'] as $m) {
+                if ($m['rsvp_status'] === 'attending') {
+                    $attending[$m['invitee_id']] = true;
+                }
+            }
+        }
+
+        foreach ($body['events'] ?? [] as $e => $event) {
+            foreach ($event['members'] ?? [] as $i => $m) {
+                $status = $m['rsvp_status'] ?? null;
+                if ($status === 'attending') {
+                    $attending[$m['invitee_id']] = true;
+                    $body['events'][$e]['members'][$i] += ['dietary_notes' => ''];
+                } elseif ($status === 'declined') {
+                    // Recomputed below from the whole family.
+                }
+            }
+        }
+
+        // Attending anything after the save = attending in an event the body
+        // doesn't change, or attending in the body.
+        $after = [];
+        foreach ($current['events'] as $event) {
+            $sent = null;
+            foreach ($body['events'] ?? [] as $candidate) {
+                if (($candidate['event_id'] ?? 0) === $event['event_id']) {
+                    $sent = array_column($candidate['members'] ?? [], 'rsvp_status', 'invitee_id');
+                }
+            }
+            foreach ($event['members'] as $m) {
+                $status = $sent[$m['invitee_id']] ?? $m['rsvp_status'];
+                if ($status === 'attending') {
+                    $after[$m['invitee_id']] = true;
+                }
+            }
+        }
+
+        $members      = array_column($current['members'], null, 'invitee_id');
+        $hasArrival   = array_column($body['arrivals'] ?? [], null, 'invitee_id');
+        $hasStay      = array_column($body['stays'] ?? [], null, 'invitee_id');
+
+        foreach (array_keys($after) as $id) {
+            if (!isset($hasArrival[$id]) && ($members[$id]['arrival']['status'] ?? 'unanswered') === 'unanswered') {
+                $body['arrivals'][] = ['invitee_id' => $id, 'status' => 'unknown'];
+            }
+            if ($current['stay'] !== null && !isset($hasStay[$id]) && ($members[$id]['stay'] ?? null) === null) {
+                $body['stays'][] = ['invitee_id' => $id, 'choice' => 'undisclosed'];
+            }
+        }
+
+        return $body;
     }
 
     /** One event's members keyed by invitee ID, from a bundle payload. */

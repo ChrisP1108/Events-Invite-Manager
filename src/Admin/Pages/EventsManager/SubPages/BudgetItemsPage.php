@@ -11,6 +11,7 @@ use EventsInviteManager\Admin\AdminMenu;
 use EventsInviteManager\Models\BudgetItem;
 use EventsInviteManager\Models\BudgetPlan;
 use EventsInviteManager\Models\Category;
+use EventsInviteManager\Models\FileAttachment;
 use EventsInviteManager\Models\Vendor;
 
 /**
@@ -77,8 +78,9 @@ final class BudgetItemsPage extends AbstractAdminPage
 
         $query = sanitize_text_field(wp_unslash($_GET['query'] ?? ''));
         $items = BudgetItem::suggest($query, 12);
+        $files = FileAttachment::describeForMany(FileAttachment::ENTITY_BUDGET_ITEM, array_map(static fn(BudgetItem $i): int => $i->id, $items));
 
-        $results = array_map(static function (BudgetItem $item): array {
+        $results = array_map(static function (BudgetItem $item) use ($files): array {
             $vendor       = $item->vendorId ? Vendor::find($item->vendorId) : null;
             $imageThumb   = $item->imageAttachmentId > 0
                 ? (wp_get_attachment_image_url($item->imageAttachmentId, 'thumbnail') ?: '')
@@ -94,6 +96,7 @@ final class BudgetItemsPage extends AbstractAdminPage
                 'notes'           => $item->notes,
                 'image_id'        => $item->imageAttachmentId,
                 'image_thumb_url' => $imageThumb,
+                'files'           => $files[$item->id] ?? [],
             ];
         }, $items);
 
@@ -163,10 +166,14 @@ final class BudgetItemsPage extends AbstractAdminPage
             'unit_cost_cents'     => $unitCents,
         ];
         $categoryIds = array_map('intval', (array) ($_POST['category_ids'] ?? []));
+        $fileIds     = $this->postedFileIds();
 
         if ($id > 0) {
             BudgetItem::update($id, $data);
             Category::syncToEntity('budget_item', $id, $categoryIds);
+            if ($fileIds !== null) {
+                FileAttachment::sync(FileAttachment::ENTITY_BUDGET_ITEM, $id, $fileIds);
+            }
             wp_redirect(AdminMenu::tabUrl(AdminMenu::TAB_BUDGET_LINE_ITEMS, [
                 'action'      => 'edit',
                 'id'          => $id,
@@ -182,6 +189,9 @@ final class BudgetItemsPage extends AbstractAdminPage
                 exit;
             }
             Category::syncToEntity('budget_item', $item->id, $categoryIds);
+            if ($fileIds !== null) {
+                FileAttachment::sync(FileAttachment::ENTITY_BUDGET_ITEM, $item->id, $fileIds);
+            }
             wp_redirect(AdminMenu::tabUrl(AdminMenu::TAB_BUDGET_LINE_ITEMS, [
                 'action'      => 'edit',
                 'id'          => $item->id,
@@ -255,7 +265,7 @@ final class BudgetItemsPage extends AbstractAdminPage
             <?php $this->renderNotice($message, $error); ?>
 
             <p class="description" style="margin-bottom:16px;">
-                A shared library of cost line items. Each item stores the label, vendor, unit cost, image, and notes.
+                A shared library of cost line items. Each item stores the label, vendor, unit cost, image, notes, and files (invoices, estimates, receipts).
                 Add items to budget plans from the <a href="<?= esc_url(AdminMenu::tabUrl(AdminMenu::TAB_BUDGET)); ?>">Budget Plans</a> tab,
                 where you can also set event assignment, quantity, and payment details per plan.
             </p>
@@ -330,6 +340,7 @@ final class BudgetItemsPage extends AbstractAdminPage
         $itemIds       = array_map(static fn(BudgetItem $i): int => $i->id, $items);
         $planIdsByItem = BudgetItem::planIdsForItems($itemIds);
         $catsByItem    = Category::forEntities('budget_item', $itemIds);
+        $filesByItem   = FileAttachment::describeForMany(FileAttachment::ENTITY_BUDGET_ITEM, $itemIds);
 
         // Pre-load all plan names to avoid N+1.
         $allPlanIds   = array_unique(array_merge(...array_values($planIdsByItem)));
@@ -364,6 +375,9 @@ final class BudgetItemsPage extends AbstractAdminPage
                     <?php endif; ?>
                     <?php if ($item->websiteUrl): ?>
                         <br><a href="<?= esc_url($item->websiteUrl); ?>" target="_blank" rel="noopener" style="font-size:11px;color:#646970;">Visit site ↗</a>
+                    <?php endif; ?>
+                    <?php if (!empty($filesByItem[$item->id])): ?>
+                        <br><?= $this->fileLinksMarkup($filesByItem[$item->id]); ?>
                     <?php endif; ?>
                 </td>
                 <td><?= esc_html($item->formattedUnitCost()); ?></td>
@@ -430,7 +444,7 @@ final class BudgetItemsPage extends AbstractAdminPage
                 <div class="notice notice-info inline" style="margin:12px 0;">
                     <p>
                         <strong>Shared item:</strong> This line item is used in <?= esc_html((string) $planCount); ?> budget plan<?= $planCount > 1 ? 's' : ''; ?>.
-                        Changes to the label, vendor, cost, or notes will apply across all plans.
+                        Changes to the label, vendor, cost, notes, or files will apply across all plans.
                     </p>
                 </div>
             <?php endif; ?>
@@ -547,6 +561,16 @@ final class BudgetItemsPage extends AbstractAdminPage
                                 </p>
                             </div>
                             <p class="description" style="margin-top:6px;">Optional image from the WordPress Media Library.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Files</th>
+                        <td>
+                            <?= $this->filesFieldMarkup(
+                                'eim-bi-files',
+                                $isNew ? [] : FileAttachment::describe(FileAttachment::idsFor(FileAttachment::ENTITY_BUDGET_ITEM, $item->id)),
+                                BudgetPage::BUDGET_FILES_HELP
+                            ); ?>
                         </td>
                     </tr>
                 </table>

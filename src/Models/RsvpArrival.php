@@ -231,7 +231,7 @@ final class RsvpArrival
         }
 
         if ($status !== self::STATUS_DATE && $status !== self::STATUS_DATETIME) {
-            return ['value' => null, 'errors' => ['arrival' => 'Choose an arrival date, or "Not sure yet".']];
+            return ['value' => null, 'errors' => ['arrival' => 'Choose an arrival date and time, or "Not sure when yet".']];
         }
 
         $errors = [];
@@ -291,12 +291,12 @@ final class RsvpArrival
 
     /**
      * Human-readable value for admin screens and exports, e.g.
-     * "Fri, Jun 11, 2027 at 3:30 PM (America/Denver)", "Fri, Jun 11, 2027 (time not known)", "Not sure yet".
+     * "Fri, Jun 11, 2027 at 3:30 PM (America/Denver)", "Fri, Jun 11, 2027 (time not known)", "Not sure when yet".
      */
     public function label(): string
     {
         return match ($this->status()) {
-            self::STATUS_UNKNOWN  => 'Not sure yet',
+            self::STATUS_UNKNOWN  => 'Not sure when yet',
             self::STATUS_DATE     => self::displayDate((string) $this->arrivalDate) . ' (time not known)',
             default               => self::displayDate((string) $this->arrivalDate) . ' at '
                 . date('g:i A', (int) strtotime('2000-01-01 ' . $this->arrivalTime))

@@ -10,6 +10,7 @@ use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\InvitationGroup;
 use EventsInviteManager\Models\Invitee;
 use EventsInviteManager\Models\RsvpArrival;
+use EventsInviteManager\Models\RsvpStay;
 
 /**
  * One invitation's whole family of events: the confirmation code's own
@@ -31,6 +32,11 @@ use EventsInviteManager\Models\RsvpArrival;
  * RelatedEventAccessResolver) can't be answered by the guest; it is listed in
  * $unavailable and doesn't block completion, rather than trapping the guest.
  *
+ * One invitation, one RSVP window: in the combined RSVP every child event
+ * follows the parent's RSVP start and deadline (accessFor()), so a guest can
+ * answer the whole invitation as soon as the parent opens. The child's own
+ * window still applies to the single-event endpoints.
+ *
  * Read-only value object; build it with RsvpBundleResolver.
  */
 final class RsvpBundle
@@ -47,6 +53,7 @@ final class RsvpBundle
      * @param array<int, array{event: Event, group: InvitationGroup, flow: RsvpFlowResult, is_root: bool}> $entries Root first, then children in display order.
      * @param Event[] $unavailable Children the code is authorised for but that have no materialised group.
      * @param array<int, RsvpArrival> $arrivals Keyed by invitee ID (root group scope).
+     * @param array<int, RsvpStay>    $stays    Keyed by invitee ID (root group scope).
      */
     public function __construct(
         public readonly string          $code,
@@ -55,6 +62,7 @@ final class RsvpBundle
         public readonly array           $entries,
         public readonly array           $unavailable,
         public readonly array           $arrivals,
+        public readonly array           $stays = [],
     ) {}
 
     /** The root event's flow. */
@@ -114,6 +122,39 @@ final class RsvpBundle
         return $this->hasAnyAttending()
             ? RsvpFlowResult::ACTION_DASHBOARD_REDIRECT
             : RsvpFlowResult::ACTION_DECLINED;
+    }
+
+    /**
+     * The entries in date/time order (earliest start first; undated events
+     * last; ties keep the parent first, then the admin's child order). Used
+     * for display — `entries` stays parent-first for the rules above.
+     *
+     * @return array<int, array{event: Event, group: InvitationGroup, flow: RsvpFlowResult, is_root: bool}>
+     */
+    public function chronologicalEntries(): array
+    {
+        $entries = $this->entries;
+        $order   = array_flip(array_keys($entries));
+
+        uksort($entries, static function (int $a, int $b) use ($entries, $order): int {
+            $startA = $entries[$a]['event']->startDatetime;
+            $startB = $entries[$b]['event']->startDatetime;
+
+            if ($startA !== $startB) {
+                if ($startA === null || $startA === '') {
+                    return 1;
+                }
+                if ($startB === null || $startB === '') {
+                    return -1;
+                }
+
+                return strcmp($startA, $startB);
+            }
+
+            return $order[$a] <=> $order[$b];
+        });
+
+        return array_values($entries);
     }
 
     /** Whether anyone on the invitation is attending any event. */
@@ -206,6 +247,51 @@ final class RsvpBundle
         }
 
         return self::ACCESS_OPEN;
+    }
+
+    /**
+     * What the guest may change for one event in the combined RSVP: the
+     * access() rules, using the parent's RSVP window for every event and the
+     * event's own answers for "is anyone still unanswered".
+     *
+     * @param array{event: Event, group: InvitationGroup, flow: RsvpFlowResult, is_root: bool} $entry
+     */
+    public function accessFor(array $entry): string
+    {
+        $root = $this->rootFlow();
+
+        if ($root->rsvpStartPending) {
+            return self::ACCESS_NOT_OPEN;
+        }
+
+        if ($root->rsvpDeadlinePassed) {
+            foreach ($entry['flow']->members as $member) {
+                if ($member->rsvpStatus === InvitationGroup::RSVP_PENDING) {
+                    return self::ACCESS_CLOSED;
+                }
+            }
+
+            return self::ACCESS_ATTENDANCE_LOCKED;
+        }
+
+        return self::ACCESS_OPEN;
+    }
+
+    /**
+     * The event whose lodging options the per-person stay question uses: the
+     * parent when it offers lodging, otherwise the first child that does.
+     *
+     * @return array{event: Event, group: InvitationGroup, flow: RsvpFlowResult, is_root: bool}|null
+     */
+    public function stayEntry(): ?array
+    {
+        foreach ($this->entries as $entry) {
+            if ($entry['flow']->requiresLodging) {
+                return $entry;
+            }
+        }
+
+        return null;
     }
 
     /** The family's time zone (the root event's, else the site's). */
@@ -309,6 +395,12 @@ final class RsvpBundle
         ksort($arrivals);
         foreach ($arrivals as $inviteeId => $arrival) {
             $state['arrivals'][] = [$inviteeId, $arrival->arrivalDate, $arrival->arrivalTime, $arrival->isUnknown];
+        }
+
+        $stays = $this->stays;
+        ksort($stays);
+        foreach ($stays as $inviteeId => $stay) {
+            $state['stays'][] = [$inviteeId, $stay->choice, $stay->lodgingId, $stay->details];
         }
 
         return substr(hash('sha256', (string) wp_json_encode($state)), 0, 32);

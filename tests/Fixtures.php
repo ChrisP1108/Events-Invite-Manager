@@ -164,6 +164,7 @@ final class Fixtures
                 $groupList = implode(',', array_map('intval', $groups));
                 $wpdb->query('DELETE FROM ' . DatabaseManager::invitationGroupMembersTable() . " WHERE group_id IN ({$groupList})");
                 $wpdb->query('DELETE FROM ' . DatabaseManager::rsvpArrivalsTable() . " WHERE invitation_group_id IN ({$groupList})");
+                $wpdb->query('DELETE FROM ' . DatabaseManager::rsvpStaysTable() . " WHERE invitation_group_id IN ({$groupList})");
             }
             foreach ([
                 DatabaseManager::invitationGroupsTable(),
@@ -173,6 +174,7 @@ final class Fixtures
                 DatabaseManager::eventLodgingTable(),
                 DatabaseManager::eventMessagesTable(),
                 DatabaseManager::rsvpArrivalsTable(),
+                DatabaseManager::rsvpStaysTable(),
             ] as $table) {
                 $wpdb->query("DELETE FROM {$table} WHERE event_id IN ({$events})");
             }

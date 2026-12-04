@@ -12,12 +12,14 @@ use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Models\Category;
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\EventNote;
+use EventsInviteManager\Models\FileAttachment;
 
 /**
  * The Notes tab on the event edit screen.
  *
  * Admins add timestamped notes about an event, tag them with categories (the
- * shared category library), and edit or delete them. One form adds notes; on
+ * shared category library), attach files (PDFs, images) from the Media
+ * Library, and edit or delete them. One form adds notes; on
  * a master (parent) event it also asks which event the note is about: the
  * master event or one of its child events.
  *
@@ -206,12 +208,12 @@ final class EventNotesSection extends AbstractAdminPage
             <thead>
                 <tr>
                     <?= $this->renderLeadingHeaderCells($p . '-' . $event->id); ?>
-                    <th><?= $this->sortLinkFor('Note', 'note'); ?></th>
+                    <th style="width: 20%;"><?= $this->sortLinkFor('Note', 'note'); ?></th>
                     <?php if ($children): ?>
-                        <th style="width:12%;"><?= $this->sortLinkFor('Child Event', 'event'); ?></th>
+                        <th style="width:20%;"><?= $this->sortLinkFor('Child Event', 'event'); ?></th>
                     <?php endif; ?>
-                    <th style="width:17%;"><?= $this->sortLinkFor('Categories', 'categories'); ?></th>
-                    <th style="width:14%;">
+                    <th style="width:20%;"><?= $this->sortLinkFor('Categories', 'categories'); ?></th>
+                    <th style="width:20%;">
                         <?= $this->sortLinkFor('Created', 'created_at', true); ?>
                         <span aria-hidden="true" style="color:#999;">·</span>
                         <?= $this->sortLinkFor('Edited', 'updated_at'); ?>
@@ -281,6 +283,15 @@ final class EventNotesSection extends AbstractAdminPage
                         <th scope="row">Categories</th>
                         <td><?php $this->renderCategoryPicker('eim-note-cat-picker', $selCats, wp_create_nonce('eim_suggest_categories_nonce')); ?></td>
                     </tr>
+                    <tr>
+                        <th scope="row">Files</th>
+                        <td>
+                            <?= $this->filesFieldMarkup(
+                                'eim-note-files',
+                                $editing === null ? [] : FileAttachment::describe(FileAttachment::idsFor(FileAttachment::ENTITY_EVENT_NOTE, $editing->id))
+                            ); ?>
+                        </td>
+                    </tr>
                 </table>
                 <p style="margin:0;display:flex;gap:8px;align-items:center;">
                     <?php submit_button($editing ? 'Update Note' : 'Add Note', 'primary', 'submit', false); ?>
@@ -307,8 +318,10 @@ final class EventNotesSection extends AbstractAdminPage
             return;
         }
 
-        $p          = self::PREFIXES[$list];
-        $catsByNote = Category::forEntities(EventNote::CATEGORY_ENTITY, array_map(static fn(EventNote $n): int => $n->id, $notes));
+        $p           = self::PREFIXES[$list];
+        $noteIds     = array_map(static fn(EventNote $n): int => $n->id, $notes);
+        $catsByNote  = Category::forEntities(EventNote::CATEGORY_ENTITY, $noteIds);
+        $filesByNote = FileAttachment::describeForMany(FileAttachment::ENTITY_EVENT_NOTE, $noteIds);
 
         foreach ($notes as $i => $note) {
             $cats      = $catsByNote[$note->id] ?? [];
@@ -321,7 +334,12 @@ final class EventNotesSection extends AbstractAdminPage
             ?>
             <tr id="eim-note-<?= esc_attr($note->id); ?>">
                 <?= $this->renderLeadingCells($p . '-bulk-form', $p . '-' . $event->id, $note->id, $label, $offset + $i + 1); ?>
-                <td><div class="eim-note-text" style="white-space:pre-wrap;word-break:break-word;"><?= esc_html($note->note); ?></div></td>
+                <td>
+                    <div class="eim-note-text" style="white-space:pre-wrap;word-break:break-word;"><?= esc_html($note->note); ?></div>
+                    <?php if (!empty($filesByNote[$note->id])): ?>
+                        <div style="margin-top:6px;"><?= $this->fileLinksMarkup($filesByNote[$note->id]); ?></div>
+                    <?php endif; ?>
+                </td>
                 <?php if ($list === self::LIST_CHILDREN): ?>
                     <td><?= esc_html($note->eventName); ?></td>
                 <?php endif; ?>
@@ -416,6 +434,7 @@ final class EventNotesSection extends AbstractAdminPage
         $noteEventId = (int) ($_POST['note_event_id'] ?? $eventId);
         $text        = trim(sanitize_textarea_field(wp_unslash((string) ($_POST['note'] ?? ''))));
         $categoryIds = array_map('intval', (array) ($_POST['category_ids'] ?? []));
+        $fileIds     = $this->postedFileIds();
         $editArg     = $noteId > 0 ? '&note_id=' . $noteId : '';
 
         if (!in_array($noteEventId, $scopeIds, true)) {
@@ -438,10 +457,16 @@ final class EventNotesSection extends AbstractAdminPage
             }
 
             EventNote::update($noteId, $noteEventId, $text, $categoryIds);
+            if ($fileIds !== null) {
+                FileAttachment::sync(FileAttachment::ENTITY_EVENT_NOTE, $noteId, $fileIds);
+            }
             $this->redirect($redirect . '&eim_message=event_note_updated');
         }
 
         $newId = EventNote::create($noteEventId, $text, get_current_user_id(), $categoryIds);
+        if ($newId !== false && $fileIds !== null) {
+            FileAttachment::sync(FileAttachment::ENTITY_EVENT_NOTE, $newId, $fileIds);
+        }
         $this->redirect($redirect . ($newId === false ? '&eim_error=event_note_save_failed' : '&eim_message=event_note_added'));
     }
 
@@ -722,10 +747,12 @@ final class EventNotesSection extends AbstractAdminPage
      */
     private function exportRowsFor(Event $event, array $notes): array
     {
-        $catsByNote = Category::forEntities(EventNote::CATEGORY_ENTITY, array_map(static fn(EventNote $n): int => $n->id, $notes));
-        $isMaster   = $this->childEvents($event) !== [];
+        $noteIds     = array_map(static fn(EventNote $n): int => $n->id, $notes);
+        $catsByNote  = Category::forEntities(EventNote::CATEGORY_ENTITY, $noteIds);
+        $filesByNote = FileAttachment::describeForMany(FileAttachment::ENTITY_EVENT_NOTE, $noteIds);
+        $isMaster    = $this->childEvents($event) !== [];
 
-        return array_map(static function (EventNote $note) use ($catsByNote, $event, $isMaster): array {
+        return array_map(static function (EventNote $note) use ($catsByNote, $filesByNote, $event, $isMaster): array {
             $role = $note->eventParentId !== null ? 'child event' : ($isMaster && $note->eventId === $event->id ? 'master event' : 'event');
 
             return [
@@ -735,6 +762,7 @@ final class EventNotesSection extends AbstractAdminPage
                 'event_type'  => $role,
                 'note'        => $note->note,
                 'categories'  => array_map(static fn(Category $c): string => EventNote::categoryLabel($c), $catsByNote[$note->id] ?? []),
+                'files'       => FileAttachment::exportRows($filesByNote[$note->id] ?? []),
                 'created_at'  => EventNote::isoTimestamp($note->createdTimestamp()),
                 'last_edited' => $note->wasEdited() ? EventNote::isoTimestamp($note->updatedTimestamp()) : null,
                 'author'      => $note->authorName,
@@ -748,7 +776,7 @@ final class EventNotesSection extends AbstractAdminPage
      */
     private function writeCsvRows($out, array $rows): void
     {
-        fputcsv($out, ['Note ID', 'Event ID', 'Event', 'Event Type', 'Note', 'Categories', 'Created', 'Last Edited', 'Author']);
+        fputcsv($out, ['Note ID', 'Event ID', 'Event', 'Event Type', 'Note', 'Categories', 'Files', 'Created', 'Last Edited', 'Author']);
 
         foreach ($rows as $row) {
             fputcsv($out, [
@@ -758,6 +786,7 @@ final class EventNotesSection extends AbstractAdminPage
                 ucfirst((string) $row['event_type']),
                 $row['note'],
                 implode(', ', $row['categories']),
+                implode("\n", array_map(static fn(array $f): string => $f['url'], $row['files'])),
                 $row['created_at'],
                 $row['last_edited'] ?? '',
                 $row['author'],

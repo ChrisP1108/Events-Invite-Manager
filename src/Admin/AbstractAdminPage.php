@@ -6,6 +6,8 @@ namespace EventsInviteManager\Admin;
 
 if (!defined('ABSPATH')) exit;
 
+use EventsInviteManager\Models\FileAttachment;
+
 /**
  * Shared rendering helpers for the plugin's admin page classes.
  */
@@ -345,6 +347,86 @@ abstract class AbstractAdminPage
             esc_attr(sprintf(__('View full-size image for %s', 'events-invite-manager'), $label)),
             esc_url($thumbUrl)
         );
+    }
+
+    /**
+     * Renders a "Files" form field: the attached files plus an "Add Files"
+     * button that opens the Media Library (any file type, multiple).
+     * admin-file-attachments.js drives it; other scripts reach it through
+     * window.eimFilePickers[$pickerId].
+     *
+     * Posts `attachment_ids[]` in display order, plus `attachment_ids_submitted`
+     * so an empty list clears the files (see postedFileIds()).
+     *
+     * @param string                         $pickerId Unique element ID.
+     * @param array<int,array<string,mixed>> $files    FileAttachment::describe() rows.
+     * @param string                         $help     Extra help text shown under the field.
+     */
+    protected function filesFieldMarkup(string $pickerId, array $files, string $help = ''): string
+    {
+        ob_start();
+        ?>
+        <input type="hidden" name="attachment_ids_submitted" value="1">
+        <div class="eim-files" id="<?= esc_attr($pickerId); ?>"
+             data-files="<?= esc_attr((string) wp_json_encode(array_values($files))); ?>">
+            <ul class="eim-files-list"></ul>
+            <p class="eim-files-empty description">No files attached.</p>
+            <p class="eim-files-actions">
+                <button type="button" class="button eim-files-add">
+                    <span class="dashicons dashicons-paperclip" aria-hidden="true"></span> Add Files
+                </button>
+            </p>
+        </div>
+        <p class="description" style="margin-top:6px;">
+            Optional. Attach PDFs (invoices, quotes, contracts, receipts) or images from the WordPress Media Library, or upload new ones from the picker.
+            <?= esc_html($help); ?>
+            Removing a file here doesn't delete it from the Media Library.
+        </p>
+        <?php
+        return (string) ob_get_clean();
+    }
+
+    /**
+     * Compact file list for list-table rows: a paperclip and one link per file
+     * (opens in a new tab).
+     *
+     * @param array<int,array<string,mixed>> $files FileAttachment::describe() rows.
+     */
+    protected function fileLinksMarkup(array $files): string
+    {
+        if (empty($files)) {
+            return '';
+        }
+
+        $links = array_map(static fn(array $file): string => sprintf(
+            '<a href="%s" target="_blank" rel="noopener" title="%s">%s</a>',
+            esc_url((string) $file['url']),
+            esc_attr(trim((string) $file['title'] . ($file['size'] !== '' ? ' (' . $file['size'] . ')' : ''))),
+            esc_html((string) $file['filename'])
+        ), $files);
+
+        return sprintf(
+            '<span class="eim-file-links"><span class="dashicons dashicons-paperclip" role="img" aria-label="%s"></span>%s</span>',
+            esc_attr(sprintf(_n('%d file', '%d files', count($files), 'events-invite-manager'), count($files))),
+            implode('<span aria-hidden="true">, </span>', $links)
+        );
+    }
+
+    /**
+     * Reads the attachment IDs posted by filesFieldMarkup().
+     *
+     * @return int[]|null Sanitized attachment IDs in order, or null when the form
+     *                    had no Files field (leave the record's files unchanged).
+     */
+    protected function postedFileIds(): ?array
+    {
+        if (!isset($_POST['attachment_ids_submitted'])) {
+            return null;
+        }
+
+        $raw = wp_unslash($_POST['attachment_ids'] ?? []);
+
+        return FileAttachment::sanitizeIds(is_array($raw) ? $raw : []);
     }
 
     protected function inviteeImageThumbnailMarkup(int $attachmentId, string $label): string

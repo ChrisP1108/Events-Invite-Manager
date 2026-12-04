@@ -107,8 +107,10 @@ final class MessagesAndMigrationTest extends TestCase
     {
         global $wpdb;
 
-        $this->assertSame('48', get_option('eim_db_version'));
+        $this->assertSame('50', get_option('eim_db_version'));
         $this->assertSame(DatabaseManager::rsvpArrivalsTable(), $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', DatabaseManager::rsvpArrivalsTable())));
+        $this->assertSame(DatabaseManager::rsvpStaysTable(), $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', DatabaseManager::rsvpStaysTable())));
+        $this->assertSame(DatabaseManager::attachmentMapTable(), $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', DatabaseManager::attachmentMapTable())));
 
         $column = $wpdb->get_row('SHOW COLUMNS FROM ' . DatabaseManager::eventMessagesTable() . " LIKE 'invitation_group_id'");
         $this->assertSame('YES', $column->Null);

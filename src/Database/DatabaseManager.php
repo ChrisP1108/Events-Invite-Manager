@@ -18,7 +18,7 @@ final class DatabaseManager
     /**
      * The current database schema version.
      */
-    private const SCHEMA_VERSION = '48';
+    private const SCHEMA_VERSION = '50';
 
     /**
      * The database table names.
@@ -53,6 +53,8 @@ final class DatabaseManager
     private const REQUESTED_INVITEE_ADD_ONS_TABLE        = 'eim_requested_invitee_add_ons';
     private const EVENT_NOTES_TABLE                      = 'eim_event_notes';
     private const RSVP_ARRIVALS_TABLE                    = 'eim_rsvp_arrivals';
+    private const RSVP_STAYS_TABLE                       = 'eim_rsvp_stays';
+    private const ATTACHMENT_MAP_TABLE                   = 'eim_attachment_map';
 
     /**
      * Upgrades the database schema if necessary.
@@ -529,6 +531,8 @@ final class DatabaseManager
 
         $sql .= self::eventNotesTableSql();
         $sql .= self::rsvpArrivalsTableSql();
+        $sql .= self::rsvpStaysTableSql();
+        $sql .= self::attachmentMapTableSql();
 
         dbDelta($sql);
     }
@@ -604,6 +608,134 @@ final class DatabaseManager
                 KEY event_id (event_id),
                 KEY invitee_id (invitee_id)
             ) ENGINE=InnoDB {$charset};";
+    }
+
+    /**
+     * CREATE TABLE statement for per-person stays (schema v49). Shared by
+     * createTables() and maybeCreateRsvpStaysTable().
+     *
+     * Where each person attending anything in a parent invitation's event
+     * family will stay, chosen from the lodging options of the family's
+     * lodging event (`lodging_event_id`, normally the parent). Like arrivals,
+     * one row per person per root invitation group. People can share one
+     * choice or choose individually.
+     *
+     * choice: 'lodging' (lodging_id is an eim_event_lodging row), 'other'
+     * (details describes it) or 'undisclosed'.
+     *
+     * @return string
+     */
+    public static function rsvpStaysTableSql(): string
+    {
+        global $wpdb;
+
+        $table   = self::rsvpStaysTable();
+        $charset = $wpdb->get_charset_collate();
+
+        return "CREATE TABLE {$table} (
+                id                  BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+                event_id            BIGINT(20) UNSIGNED NOT NULL,
+                invitation_group_id BIGINT(20) UNSIGNED NOT NULL,
+                invitee_id          BIGINT(20) UNSIGNED NOT NULL,
+                lodging_event_id    BIGINT(20) UNSIGNED NOT NULL,
+                choice              VARCHAR(12)         NOT NULL DEFAULT 'lodging',
+                lodging_id          BIGINT(20) UNSIGNED NULL DEFAULT NULL,
+                details             VARCHAR(500)        NOT NULL DEFAULT '',
+                created_at          DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at          DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY group_invitee (invitation_group_id, invitee_id),
+                KEY event_id (event_id),
+                KEY invitee_id (invitee_id)
+            ) ENGINE=InnoDB {$charset};";
+    }
+
+    /**
+     * CREATE TABLE statement for file attachments (schema v50). Shared by
+     * createTables() and maybeCreateAttachmentMapTable().
+     *
+     * Links plugin records to WordPress Media Library attachments of any type
+     * (invoices, estimates, contracts, receipts, extra photos), the same
+     * entity_type / entity_id pattern as eim_category_map. Entity types are the
+     * FileAttachment::ENTITY_* constants: 'budget_item' (a global budget item,
+     * so every plan using it sees the files) and 'event_note'. sort_order keeps
+     * the order the admin arranged the files in. Only the link is stored — the
+     * Media Library owns the file.
+     *
+     * @return string
+     */
+    public static function attachmentMapTableSql(): string
+    {
+        global $wpdb;
+
+        $table   = self::attachmentMapTable();
+        $charset = $wpdb->get_charset_collate();
+
+        return "CREATE TABLE {$table} (
+                id            BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+                entity_type   VARCHAR(50)         NOT NULL,
+                entity_id     BIGINT(20) UNSIGNED NOT NULL,
+                attachment_id BIGINT(20) UNSIGNED NOT NULL,
+                sort_order    INT                 NOT NULL DEFAULT 0,
+                created_at    DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY entity_attachment (entity_type, entity_id, attachment_id),
+                KEY entity_lookup (entity_type, entity_id),
+                KEY attachment_id (attachment_id)
+            ) ENGINE=InnoDB {$charset};";
+    }
+
+    /**
+     * Creates the file attachments table on its own, idempotently
+     * (see maybeCreateRsvpArrivalsTable()).
+     *
+     * @return void
+     */
+    public static function maybeCreateAttachmentMapTable(): void
+    {
+        global $wpdb;
+
+        static $checked = false;
+
+        if ($checked) {
+            return;
+        }
+
+        $checked = true;
+        $table   = self::attachmentMapTable();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table) {
+            return;
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta(self::attachmentMapTableSql());
+    }
+
+    /**
+     * Creates the stays table on its own, idempotently (see maybeCreateRsvpArrivalsTable()).
+     *
+     * @return void
+     */
+    public static function maybeCreateRsvpStaysTable(): void
+    {
+        global $wpdb;
+
+        static $checked = false;
+
+        if ($checked) {
+            return;
+        }
+
+        $checked = true;
+        $table   = self::rsvpStaysTable();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table) {
+            return;
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta(self::rsvpStaysTableSql());
     }
 
     /**
@@ -958,5 +1090,19 @@ final class DatabaseManager
     {
         global $wpdb;
         return $wpdb->prefix . self::RSVP_ARRIVALS_TABLE;
+    }
+
+    /** @return string Fully-qualified per-person stays table name. */
+    public static function rsvpStaysTable(): string
+    {
+        global $wpdb;
+        return $wpdb->prefix . self::RSVP_STAYS_TABLE;
+    }
+
+    /** @return string Fully-qualified file attachments (entity → Media Library) table name. */
+    public static function attachmentMapTable(): string
+    {
+        global $wpdb;
+        return $wpdb->prefix . self::ATTACHMENT_MAP_TABLE;
     }
 }

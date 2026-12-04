@@ -8,6 +8,7 @@ if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\RsvpArrival;
+use EventsInviteManager\Models\RsvpStay;
 
 /**
  * Builds the RsvpBundle for a confirmation code: the code's own event and
@@ -82,6 +83,7 @@ final class RsvpBundleResolver
             entries:     $entries,
             unavailable: $unavailable,
             arrivals:    RsvpArrival::forGroup($root->group->id),
+            stays:       RsvpStay::forGroup($root->group->id),
         );
     }
 

@@ -11,9 +11,9 @@ use EventsInviteManager\Database\DatabaseManager;
 /**
  * Represents a single global budget line item in the shared library.
  *
- * Global items hold the reusable metadata — label, vendor, cost, image, notes —
- * while plan-specific usage data (quantity, paid amount, deadline) lives in
- * BudgetLineItem (eim_budget_line_items).
+ * Global items hold the reusable metadata — label, vendor, cost, image, notes,
+ * file attachments (FileAttachment) — while plan-specific usage data
+ * (quantity, paid amount, deadline) lives in BudgetLineItem (eim_budget_line_items).
  */
 final class BudgetItem
 {
@@ -93,6 +93,8 @@ final class BudgetItem
             Category::syncToEntity('budget_line_item', $usageId, []);
         }
         $wpdb->delete($lineTable, ['global_item_id' => $id]);
+        // Unlink its files; the Media Library files themselves are kept.
+        FileAttachment::deleteForEntity(FileAttachment::ENTITY_BUDGET_ITEM, $id);
         return $wpdb->delete(DatabaseManager::budgetItemsTable(), ['id' => $id]) !== false;
     }
 

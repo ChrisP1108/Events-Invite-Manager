@@ -430,12 +430,13 @@
             title.textContent = payload.title || 'RSVP Details';
             header.appendChild(title);
 
+            // Same round "x" as the full-size image viewer, pinned to the corner
+            // of the dark overlay (eim-invitee-image-modal-close in admin.css).
             const close = document.createElement('button');
             close.type = 'button';
-            close.className = 'button-link eim-rsvp-modal-close';
+            close.className = 'button-link eim-rsvp-modal-close eim-invitee-image-modal-close';
             close.setAttribute('aria-label', 'Close RSVP details');
-            close.textContent = 'Close';
-            header.appendChild(close);
+            close.textContent = 'x';
             modal.appendChild(header);
 
             const body = document.createElement('div');
@@ -467,7 +468,7 @@
             }
 
             modal.appendChild(body);
-            overlay.appendChild(modal);
+            overlay.append(close, modal);
             document.body.appendChild(overlay);
 
             this.#overlay = overlay;

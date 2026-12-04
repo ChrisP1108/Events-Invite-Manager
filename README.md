@@ -56,10 +56,15 @@ Guardrails: only one hierarchy level is supported (no grandchildren); deleting a
 ### Combined RSVP (`/rsvp-bundle`)
 `GET /wp-json/eim/v1/rsvp-bundle` returns a whole invitation — the parent and its children — in one payload: every person, every event with its access state (`open`, `not-open`, `closed`, `attendance-locked`), per-person answers, menu and lodging options, each person's anticipated arrival, the invitation-wide note, length `limits`, the allowed `arrival_window`, and a `revision` token. Contact details are not included.
 
+In the combined RSVP every child event follows the **parent's RSVP start and deadline** (`RsvpBundle::accessFor()`), so the whole invitation opens and closes together; the child's own window still applies to the single-event endpoints.
+
 `POST /wp-json/eim/v1/rsvp-bundle` saves the whole invitation in **one transaction**: it locks the family's invitation groups, validates everything (authorisation, people on the invitation, each event's RSVP window and attendance lock, required menu choices for attending guests, lodging for attending guests of lodging events, valid options for that event, arrival dates within the window, length limits), writes, re-reads and verifies what it wrote, then commits — or rolls back and changes nothing. A stale `expected_revision` is refused with 409 so one guest can't silently overwrite another's answers. Members omitted from an event keep their answer; a pending member is never declined implicitly. The response reports `was_complete` and `newly_completed` (computed inside the lock) so a front end can run a one-time completion action. Writes are throttled per code (30/hour).
 
 ### Anticipated Arrival
-Each person attending any event on an invitation can give an optional anticipated **first arrival** for the event family (the weekend, not each event): a date, a date and time, or "not sure yet". It is stored once per person per parent invitation group (`eim_rsvp_arrivals`, schema v48) and shared by the parent and all children; it never carries over to an unrelated invitation. Dates/times are local to the family's time zone (stored with the row). It is shown in the guest dashboard payload, the Invited Invitees table, the RSVP Details modal, and the event CSV/JSON exports (`Anticipated Arrival`, `Arrival Date`, `Arrival Time`, `Arrival Time Zone`). It is cleared when the person attends nothing, and removed with the person or invitation.
+Each person attending any event on an invitation can give an optional anticipated **first arrival** for the event family (the weekend, not each event): a date, a date and time, or "not sure yet". It is stored once per person per parent invitation group (`eim_rsvp_arrivals`, schema v48) and shared by the parent and all children; it never carries over to an unrelated invitation. Dates/times are local to the family's time zone (stored with the row). It is shown in the guest dashboard payload, the Invited Invitees table, the RSVP Details modal, and the event CSV/JSON exports (`Anticipated Arrival`, `Arrival Date`, `Arrival Time`, `Arrival Time Zone`). It is required for everyone attending something (a date, a date and time, or "not sure yet"), cleared when the person attends nothing, and removed with the person or invitation.
+
+### Per-person stays
+Where each person attending anything will stay is also collected once per person per parent invitation (`eim_rsvp_stays`, schema v49), chosen from the lodging options of the family's lodging event (the parent when it offers lodging, otherwise the first child that does): a listed option, Other (with details) or Prefer not to disclose. People on one invitation can stay in different places, and someone attending only a child event is asked too. It is required for everyone attending something when lodging is offered. For people attending the lodging event the choice is mirrored onto that event's member lodging columns (so EIM's lodging step, the Lodging column and existing exports agree), and the group's lodging notes summarise any "Other" details. Admin views show **Staying At** per person; exports add a `Staying At` column / `staying_at` field.
 
 ### Venue Assignment
 Each event can have a single venue selected from the location library. Typing in the venue field triggers a live search and shows matching locations with their addresses. Selecting a location auto-fills the hidden address fields and displays the formatted address below the input as read-only confirmation text.
@@ -81,13 +86,20 @@ The Gifts admin table supports AJAX live search, sortable columns, and bulk oper
 A conversation thread system between invitees and the admin, one thread per invitation (the parent event's invitation group). It works for couples and families with a connection group and for individual invitees without one — no artificial connection group is needed. The thread is always resolved on the server from the confirmation code, so one code can't read another invitation's conversation. Invitees send messages through the frontend REST API; admins read and reply from the **Messages** admin tab (the **From** column names the connection group, or the individual for an individual invitation) and from an event's **Messages** tab (one row per invitation). Admin replies are flagged as `is_admin_reply` and are always marked read. Unread message counts are surfaced in the admin list so nothing is missed. Messages written before schema v48 were threaded by connection group only; the upgrade assigns them to their invitation when that is unambiguous, and any that can't be assigned stay visible in their connection group's thread.
 
 ### Event Notes
-A **Notes** tab on each event's edit screen holds private planning notes (administrators only; never returned by the REST API). Each note is plain text with line breaks, can be tagged with categories from the shared category library, and records when it was added (and by whom) and when it was last edited. Notes can be edited or deleted one at a time, or deleted in bulk.
+A **Notes** tab on each event's edit screen holds private planning notes (administrators only; never returned by the REST API). Each note is plain text with line breaks, can be tagged with categories from the shared category library, can have **files** attached (PDF quotes, contracts, receipts or images from the Media Library — see [File Attachments](#file-attachments)), and records when it was added (and by whom) and when it was last edited. Notes can be edited or deleted one at a time, or deleted in bulk.
 
 - On a **master (parent) event**, the add/edit form asks which event the note is about: the master event or one of its child events. The tab then shows two lists: **Notes for the master event**, and **Child Event Notes** (every child event's notes) with a **Filter by Child Event** dropdown.
 - A child event or a standalone event shows a single list of its own notes.
 - Each list has the shared search bar ("search in" Note, Child Event or Categories), a **Filter by Category** dropdown (a parent category also matches its sub-categories), sortable columns (Note, Child Event, Categories, Created, Edited), pagination and bulk delete.
 - Each list has its own **Export to CSV / JSON** buttons, which export the notes matching that list's current search and filters.
-- Deleting an event deletes its notes. Notes are stored in `eim_event_notes` (schema v47; timestamps in UTC) and their categories in `eim_category_map` with `entity_type = 'event_note'`.
+- Deleting an event deletes its notes. Notes are stored in `eim_event_notes` (schema v47; timestamps in UTC), their categories in `eim_category_map` and their files in `eim_attachment_map`, both with `entity_type = 'event_note'`.
+
+### File Attachments
+Budget items and event notes have a **Files** field on their add/edit forms. **Add Files** opens the WordPress Media Library (any file type, several at once, and new uploads are allowed), so a quote PDF, a signed contract, a receipt or extra photos can sit next to the record they belong to. Attached files show as a list with a thumbnail (images) or icon (PDFs and other files), can be reordered with ↑/↓ and removed. List tables show them as paperclip links under the label or note text, opening in a new tab, and the budget and notes exports include them.
+
+- Budget files belong to the **global library item**, like its notes and image, so every budget plan that uses the item shows the same files. Picking a library item on a plan's Add Line Item form brings its files along.
+- Only the link is stored (`eim_attachment_map`, schema v50, `entity_type` `budget_item` or `event_note`). Removing a file from a record, or deleting the record, never deletes the file from the Media Library; deleting the file from the Media Library removes it from every record.
+- Models: `FileAttachment` (`sync()`, `idsFor()`, `describe()`); form field and row links: `AbstractAdminPage::filesFieldMarkup()` / `fileLinksMarkup()`; script: `assets/js/admin-file-attachments.js`.
 
 ### Requested Invitee Add-Ons
 Invitees can request additional guests be added to their invitation group via the `POST /request-guest` REST endpoint. Each request stores the proposed guest's contact details and is queued for admin review in the **Requested Invitees** admin tab. Admins can **approve** (creating the invitee, adding them to the connection group and invitation group, and auto-RSVPing them as attending) or **deny** the request. The full approve workflow runs inside a database transaction.
@@ -132,14 +144,14 @@ A **Newsletters** tab provides a full editorial workspace for newsletter posts i
 - **Content preview** — a "Preview Content" button below the editor renders the newsletter HTML in an isolated `<iframe>` so admin CSS cannot interfere. On desktop the preview opens **side-by-side** with the editor; on tablet and mobile it stacks below. Closing the preview returns the editor to full width. The preview **live-refreshes 1 second after typing stops** (debounced, covers both TinyMCE visual mode and raw HTML text mode).
 
 ### Budget Items Library
-A **Budget Line Items** tab holds a reusable global library of budget items — separate from any one plan — each with a label, an optional linked vendor, unit cost, and notes. Items are created once here and then added to individual budget plans' line-item tables, the same relationship the Food & Beverages library has to per-event menu assignments. The library table supports AJAX live search, sortable columns, and a **Categories column**.
+A **Budget Line Items** tab holds a reusable global library of budget items — separate from any one plan — each with a label, an optional linked vendor, unit cost, notes, an image, and **files** (invoices, estimates, contracts, receipts, extra images — see [File Attachments](#file-attachments)). Files belong to the library item, so every plan that uses it shows them. Items are created once here and then added to individual budget plans' line-item tables, the same relationship the Food & Beverages library has to per-event menu assignments. The library table supports AJAX live search, sortable columns, and a **Categories column**.
 
 ### Budget
 A **Budget** tab provides financial planning and tracking across one or more events. Budget plans contain:
 
 - **Plan details** — name, description, target total amount, and currency.
 - **Event associations** — a plan can span multiple events (many-to-many).
-- **Line items** — each item has a label, vendor name (from the vendor library), quantity (fixed or per-attending-guest), unit cost, optional total override, amount paid, and free-text notes. Line items can be linked to existing menu items or budget entries via `source_type` / `source_id`. Drag-to-reorder is supported on the line-items table.
+- **Line items** — each item has a label, vendor name (from the vendor library), quantity (fixed or per-attending-guest), unit cost, optional total override, amount paid, free-text notes, an image, and attached files (shown as paperclip links under the label). Line items can be linked to existing menu items or budget entries via `source_type` / `source_id`. Drag-to-reorder is supported on the line-items table.
 - **Summaries** — estimated total, total paid, and remaining balance are computed and displayed in a totals row.
 - The budget plan list supports AJAX live search, sortable columns, and a **Categories column** showing assigned category chips.
 
@@ -152,12 +164,12 @@ Both events and budget plans can be exported directly from the admin in two form
 - **Messages** — every invitee message and admin reply for the event, with group ID, confirmation code, direction (invitee/admin), message text, read status, and timestamp
 - **Registry: claimed items** — gift name, description, price, the purchasing group's ID and confirmation code, and purchase timestamp
 - **Registry: available items** — all unclaimed gifts with name, description, price, and website URL
-- **Notes** — every note about the event and, for a master event, its child events, with event, event type (master/child), note text, categories, created and last-edited timestamps (ISO 8601), and author
+- **Notes** — every note about the event and, for a master event, its child events, with event, event type (master/child), note text, categories, attached files, created and last-edited timestamps (ISO 8601), and author
 
 **Budget plan export** includes:
 - **Plan details** — name, description, currency, target amount, estimated total, amount paid, and remaining balance, plus linked event names
 - **Vendors** — a deduplicated list of every vendor referenced by the plan's line items, each with their database ID, company name, contact name, email, phone, and website URL
-- **Line items** — label, `vendor_id` (referencing the vendors section), vendor name, quantity, quantity mode, unit cost, total override, estimated cost, paid amount, remaining balance, payment deadline, and notes
+- **Line items** — label, `vendor_id` (referencing the vendors section), vendor name, quantity, quantity mode, unit cost, total override, estimated cost, paid amount, remaining balance, payment deadline, notes, and attached files (CSV: one URL per line in a `Files` column; JSON: a `files` array with attachment ID, title, filename, MIME type and URL)
 
 **CSV format** — multi-section document with a clearly labelled `SECTION` header row before each data block, suitable for opening in Excel or Google Sheets.
 
@@ -496,9 +508,12 @@ See **Combined RSVP** above. POST body:
     "lodging_id": 3, "lodging_booked": true, "lodging_notes": ""
   }],
   "arrivals": [{ "invitee_id": 17, "status": "datetime", "date": "2027-06-11", "time": "15:30" }],
+  "stays": [{ "invitee_id": 17, "choice": "lodging:3" }, { "invitee_id": 18, "choice": "other", "details": "Cabin" }],
   "rsvp_notes": "…"
 }
 ```
+
+Required for every guest attending something after the save (unless already stored): an arrival (`unknown`, `date` or `datetime` — `unanswered` is refused), a stay when lodging is offered, and `dietary_notes` for anyone newly attending an event (an empty string means no dietary restrictions). The per-event `lodging_*` fields are still accepted.
 
 Arrival `status` is `unanswered` (clears it), `unknown`, `date` or `datetime`. Validation errors come back as 422 with dotted keys such as `events.4.members.17.food_option_id`, `events.4.lodging` and `arrivals.17.arrival_date`.
 
@@ -540,6 +555,7 @@ Authorisation and publication checks apply either way.
 | `{prefix}eim_gift_purchases` | Purchase status per gift+event: is_purchased, purchased_at, purchased_by_group_id |
 | `{prefix}eim_event_messages` | Invitee/admin message threads, per event and invitation group (`invitation_group_id`, v48); `connection_group_id` is 0 for individual invitations |
 | `{prefix}eim_rsvp_arrivals` | Anticipated first arrival per person per parent invitation group (v48) |
+| `{prefix}eim_rsvp_stays` | Where each person will stay, per parent invitation group (v49) |
 | `{prefix}eim_requested_invitee_add_ons` | Pending guest requests submitted by invitees via the REST API, awaiting admin approval |
 | `{prefix}eim_newsletters` | Newsletter post records with title, HTML content, status, and publish date |
 | `{prefix}eim_newsletter_events` | Pivot table linking newsletters to one or more events |
@@ -547,6 +563,7 @@ Authorisation and publication checks apply either way.
 | `{prefix}eim_newsletter_tag_map` | Pivot table linking newsletters to their tags |
 | `{prefix}eim_categories` | Unified category taxonomy — name, slug, optional parent ID for one-level hierarchy |
 | `{prefix}eim_category_map` | Pivot table linking categories to any entity type (event, invitee, vendor, menu_item, etc.) |
+| `{prefix}eim_attachment_map` | Files attached to budget items and event notes: `entity_type` / `entity_id` → Media Library attachment, with display order (v50) |
 
 ---
 
@@ -557,7 +574,7 @@ Authorisation and publication checks apply either way.
 - **No build tool required:** JS is authored in native ES2022 and loaded directly — no bundler or transpilation step.
 - **Autoloading:** PSR-4 via Composer. All classes live under the `EventsInviteManager\` namespace in `src/`.
 - **QR code storage:** SVG and PNG files are written to `{wp-uploads}/eim-qr-codes/event_{event_id}_group_{group_id}/` via `wp_upload_dir()` — not inside the plugin directory — so they survive plugin updates. Files are deleted from disk whenever the associated DB record is removed.
-- **Referential integrity:** No database-level foreign keys are used. Deletion cascades are handled in PHP: deleting an event removes its invitee assignments, lodging assignments, menu item assignments, invitation groups, invitation group members, messages, requested add-ons, gift links, and QR codes; deleting a location nulls `events.venue_id` and removes its lodging pivot rows; deleting a menu item removes its event pivot rows; deleting a vendor nulls `menu_items.vendor_id` and `budget_line_items.vendor_id`; deleting an invitee removes them from connection groups and invitation groups; deleting a gift removes its event links and purchase records; deleting any entity removes its `eim_category_map` rows. `Event::delete()` itself (not just the admin caller) refuses to delete an event that still has linked child events, so no code path can leave a child pointing at a nonexistent parent.
+- **Referential integrity:** No database-level foreign keys are used. Deletion cascades are handled in PHP: deleting an event removes its invitee assignments, lodging assignments, menu item assignments, invitation groups, invitation group members, messages, requested add-ons, gift links, and QR codes; deleting a location nulls `events.venue_id` and removes its lodging pivot rows; deleting a menu item removes its event pivot rows; deleting a vendor nulls `menu_items.vendor_id` and `budget_line_items.vendor_id`; deleting an invitee removes them from connection groups and invitation groups; deleting a gift removes its event links and purchase records; deleting any entity removes its `eim_category_map` rows; deleting a budget item or event note removes its `eim_attachment_map` rows (never the Media Library files), and deleting a Media Library file removes the rows that point at it. `Event::delete()` itself (not just the admin caller) refuses to delete an event that still has linked child events, so no code path can leave a child pointing at a nonexistent parent.
 - **Category system:** `Category::forEntities(string $entityType, array $entityIds)` bulk-loads categories for an entire list in one JOIN query (keyed by entity ID), avoiding N+1 lookups in list-table renders. `Category::forEntity()` loads for a single entity. `Category::syncToEntity()` atomically replaces all category assignments for an entity.
 - **`eim_change` hook:** `EimChangeEvent::dispatch(string $type, string $changeType, mixed $data)` fires `do_action('eim_change', $event)` after every successful create, update, or delete. The `EimChangeEvent` value object (in `EventsInviteManager\Hooks\EimChangeEvent`) carries `TYPE_*` and `ADDED`/`EDITED`/`DELETED` constants. For deletes, the data snapshot is captured before the record is removed.
 - **REST API architecture:** `RestController` is a slim router. Each feature area has its own controller class (`RsvpController`, `DashboardController`, `NewsletterController`, `RegistryController`, `GuestRequestController`, `MessagesController`) extending `AbstractApiController`, which holds all shared payload-building helpers.
