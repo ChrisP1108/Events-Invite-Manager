@@ -20,6 +20,7 @@ use EventsInviteManager\Admin\Pages\EventsManager\SubPages\NewslettersPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\MessagesPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\RequestedInviteesPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\VendorsPage;
+use EventsInviteManager\Models\RequestedInviteeAddOn;
 
 /**
  * Renders the tabbed Events Manager admin page.
@@ -105,12 +106,13 @@ final class EventsManagerPage
      */
     public function renderPage(): void
     {
-        $tab = sanitize_key($_GET['tab'] ?? AdminMenu::TAB_EVENTS);
+        $tab             = sanitize_key($_GET['tab'] ?? AdminMenu::TAB_EVENTS);
+        $waitingRequests = RequestedInviteeAddOn::pendingCount();
 
         $tabs = [
             AdminMenu::TAB_EVENTS               => 'Events',
             AdminMenu::TAB_INVITEES             => 'Invitees',
-            AdminMenu::TAB_REQUESTED_INVITEES   => 'Requested Add-Ons',
+            AdminMenu::TAB_REQUESTED_INVITEES   => 'Requested Add-Ons' . ($waitingRequests > 0 ? ' (' . $waitingRequests . ')' : ''),
             AdminMenu::TAB_MESSAGES             => 'Messages',
             AdminMenu::TAB_CONNECTION_GROUPS    => 'Connection Groups',
             AdminMenu::TAB_LOCATIONS         => 'Locations',

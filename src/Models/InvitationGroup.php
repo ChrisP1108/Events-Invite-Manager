@@ -37,6 +37,8 @@ final class InvitationGroup
         public readonly ?int    $inheritedFromGroupId,
         public readonly string  $createdAt,
         public readonly string  $updatedAt,
+        /** Whether this invitation may request an additional guest (only the parent event's group is read). */
+        public readonly bool    $allowGuestRequests = false,
     ) {}
 
     // -------------------------------------------------------------------------
@@ -174,7 +176,7 @@ final class InvitationGroup
     /**
      * Returns true if any inherited invitation-group member on this (child) event
      * has left its default pending/empty state — i.e. has an RSVP status, a
-     * food/beverage/lodging selection, dietary notes, or a seat assignment.
+     * food/beverage/lodging selection, dietary restrictions or notes, or a seat assignment.
      *
      * Used to decide whether a child event may be safely unlinked from its parent.
      *
@@ -300,6 +302,8 @@ final class InvitationGroup
                           OR lodging_is_other = 1
                           OR lodging_undisclosed = 1
                           OR dietary_notes != ''
+                          OR is_vegetarian = 1
+                          OR is_gluten_free = 1
                           OR seat_assignment != ''
                       )";
         $params = $groupIds;
@@ -518,7 +522,8 @@ final class InvitationGroup
 
         $childRows = $wpdb->get_results($wpdb->prepare(
             "SELECT invitee_id, sort_order, rsvp_status, food_option_id, beverage_option_id,
-                    lodging_id, lodging_is_other, lodging_undisclosed, dietary_notes, seat_assignment
+                    lodging_id, lodging_is_other, lodging_undisclosed, dietary_notes,
+                    is_vegetarian, is_gluten_free, seat_assignment
              FROM {$membersTable} WHERE group_id = %d",
             $childGroup->id
         ));
@@ -568,6 +573,8 @@ final class InvitationGroup
                 && !$row->lodging_is_other
                 && !$row->lodging_undisclosed
                 && trim((string) $row->dietary_notes) === ''
+                && !$row->is_vegetarian
+                && !$row->is_gluten_free
                 && trim((string) $row->seat_assignment) === '';
 
             if (!$isDefault) {
@@ -1185,6 +1192,24 @@ final class InvitationGroup
     }
 
     /**
+     * Turns additional guest requests on or off for one invitation.
+     *
+     * @param int  $groupId Invitation group of the parent (or a standalone) event.
+     * @param bool $allowed
+     * @return bool
+     */
+    public static function setAllowGuestRequests(int $groupId, bool $allowed): bool
+    {
+        global $wpdb;
+
+        return $wpdb->update(
+            DatabaseManager::invitationGroupsTable(),
+            ['allow_guest_requests' => $allowed ? 1 : 0],
+            ['id' => $groupId]
+        ) !== false;
+    }
+
+    /**
      * Marks all pending members of a group as attending.
      *
      * @param int $groupId
@@ -1211,7 +1236,8 @@ final class InvitationGroup
      * @param string $status    One of the RSVP_* constants.
      * @param array  $extras    Optional keys:
      *                            food_option_id (int|null), beverage_option_id (int|null),
-     *                            dietary_notes (string), food_confirmed_at (string|null),
+     *                            dietary_notes (string), is_vegetarian (bool),
+     *                            is_gluten_free (bool), food_confirmed_at (string|null),
      *                            beverage_confirmed_at (string|null),
      *                            lodging_id (int|null), lodging_is_other (bool),
      *                            lodging_undisclosed (bool), lodging_confirmed_at (string|null).
@@ -1251,6 +1277,12 @@ final class InvitationGroup
         }
         if (array_key_exists('dietary_notes', $extras)) {
             $fields['dietary_notes'] = (string) $extras['dietary_notes'];
+        }
+        if (array_key_exists('is_vegetarian', $extras)) {
+            $fields['is_vegetarian'] = (int) (bool) $extras['is_vegetarian'];
+        }
+        if (array_key_exists('is_gluten_free', $extras)) {
+            $fields['is_gluten_free'] = (int) (bool) $extras['is_gluten_free'];
         }
         if (array_key_exists('food_confirmed_at', $extras)) {
             $fields['food_confirmed_at'] = $extras['food_confirmed_at'];
@@ -1349,6 +1381,8 @@ final class InvitationGroup
                         egm.food_option_id        AS invitation_food_option_id,
                         egm.beverage_option_id    AS invitation_beverage_option_id,
                         egm.dietary_notes         AS invitation_dietary_notes,
+                        egm.is_vegetarian         AS invitation_is_vegetarian,
+                        egm.is_gluten_free        AS invitation_is_gluten_free,
                         egm.food_confirmed_at     AS invitation_food_confirmed_at,
                         egm.beverage_confirmed_at AS invitation_beverage_confirmed_at,
                         egm.lodging_id            AS invitation_lodging_id,
@@ -1389,14 +1423,10 @@ final class InvitationGroup
     /**
      * Computes the next available sort_order for a member being added to a group.
      *
-     * Public because RequestedInviteeAddOn::approve() also needs it for its
-     * own raw member insert (it can't go through addMemberToGroup() since it
-     * needs to set rsvp_status/registered_at directly).
-     *
      * @param int $groupId
      * @return int
      */
-    public static function nextMemberSortOrder(int $groupId): int
+    private static function nextMemberSortOrder(int $groupId): int
     {
         global $wpdb;
 
@@ -1567,6 +1597,7 @@ final class InvitationGroup
             inheritedFromGroupId: isset($row->inherited_from_group_id) && $row->inherited_from_group_id !== null ? (int) $row->inherited_from_group_id : null,
             createdAt:              $row->created_at     ?? '',
             updatedAt:              $row->updated_at     ?? '',
+            allowGuestRequests:  (bool) ($row->allow_guest_requests ?? false),
         );
     }
 }

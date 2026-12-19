@@ -313,7 +313,9 @@ final class InviteesPage extends AbstractAdminPage
      */
     private function rsvpDetailsAttribute(array $payload): string
     {
-        return esc_attr((string) wp_json_encode($payload));
+        // Hex-encoded, because esc_attr() leaves an "&amp;" or "&quot;" a guest
+        // typed as it is, and the browser would decode it inside the JSON.
+        return esc_attr((string) wp_json_encode($payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT));
     }
 
     /**
@@ -334,6 +336,7 @@ final class InviteesPage extends AbstractAdminPage
                         ['label' => 'Registered',     'value' => $this->formatAdminDateTime($event['registered_at'] ?? null)],
                         ['label' => 'Food',           'value' => $this->eventMenuSelectionLabel($event, 'food')],
                         ['label' => 'Beverage',       'value' => $this->eventMenuSelectionLabel($event, 'beverage')],
+                        ['label' => 'Dietary Restrictions', 'value' => Invitee::formatDietaryRestrictions((bool) ($event['is_vegetarian'] ?? false), (bool) ($event['is_gluten_free'] ?? false))],
                         ['label' => 'Dietary Notes',  'value' => (string) ($event['dietary_notes'] ?? '')],
                     ],
                 ],

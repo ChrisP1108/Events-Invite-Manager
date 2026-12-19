@@ -13,6 +13,7 @@ use EventsInviteManager\Models\Invitee;
 use EventsInviteManager\Models\Location;
 use EventsInviteManager\Models\MenuItem;
 use EventsInviteManager\Models\QrCode;
+use EventsInviteManager\Services\GuestText;
 use EventsInviteManager\Services\RelatedEventAccessResolver;
 use EventsInviteManager\Services\RelatedEventAccessResult;
 use EventsInviteManager\Services\RsvpFlowResolver;
@@ -87,13 +88,13 @@ class RsvpController extends AbstractApiController
         $hasMemberList    = is_array($rawMemberList);
         $rawRsvpNotes     = $request->get_param('rsvp_notes');
         $hasRsvpNotes     = $rawRsvpNotes !== null;
-        $rsvpNotes        = $hasRsvpNotes ? sanitize_textarea_field((string) $rawRsvpNotes) : '';
+        $rsvpNotes        = $hasRsvpNotes ? GuestText::clean($rawRsvpNotes) : '';
         $rawLodgingBooked = $request->get_param('lodging_booked');
         $hasLodgingBooked = $rawLodgingBooked !== null && $rawLodgingBooked !== '';
         $lodgingBooked    = $hasLodgingBooked ? $this->toBool($rawLodgingBooked) : null;
         $rawLodgingNotes  = $request->get_param('lodging_notes');
         $hasLodgingNotes  = $rawLodgingNotes !== null;
-        $lodgingNotes     = $hasLodgingNotes ? sanitize_textarea_field((string) $rawLodgingNotes) : null;
+        $lodgingNotes     = $hasLodgingNotes ? GuestText::clean($rawLodgingNotes) : null;
         $currentFlow      = $this->resolver->resolveFor($event, $group, $code);
 
         if ($currentFlow->rsvpStartPending) {
@@ -206,7 +207,7 @@ class RsvpController extends AbstractApiController
 
                 // dietary_notes is a VARCHAR(500) column; reject rather than truncate.
                 if (array_key_exists('dietary_notes', $entry)
-                    && mb_strlen(sanitize_textarea_field((string) $entry['dietary_notes'])) > self::DIETARY_NOTES_MAX) {
+                    && mb_strlen(GuestText::clean($entry['dietary_notes'])) > self::DIETARY_NOTES_MAX) {
                     $validationErrors['members.' . $inviteeId . '.dietary_notes'] = sprintf('Dietary notes can be at most %d characters.', self::DIETARY_NOTES_MAX);
                 }
 
@@ -340,7 +341,13 @@ class RsvpController extends AbstractApiController
                 }
 
                 if (array_key_exists('dietary_notes', $entry)) {
-                    $extras['dietary_notes'] = sanitize_textarea_field((string) $entry['dietary_notes']);
+                    $extras['dietary_notes'] = GuestText::clean($entry['dietary_notes']);
+                }
+
+                foreach (['is_vegetarian', 'is_gluten_free'] as $restriction) {
+                    if (array_key_exists($restriction, $entry)) {
+                        $extras[$restriction] = $this->toBool($entry[$restriction]);
+                    }
                 }
 
                 $entryLodgingSelection = $this->parseLodgingSelection($entry, $validLodgingIds);
@@ -564,6 +571,8 @@ class RsvpController extends AbstractApiController
                 'food_option_id'        => $member->foodOptionId,
                 'beverage_option_id'    => $member->beverageOptionId,
                 'dietary_notes'         => $member->dietaryNotes,
+                'is_vegetarian'         => $member->isVegetarian,
+                'is_gluten_free'        => $member->isGlutenFree,
                 'food_confirmed_at'     => $member->foodConfirmedAt,
                 'beverage_confirmed_at' => $member->beverageConfirmedAt,
                 'lodging_id'            => $member->lodgingId,

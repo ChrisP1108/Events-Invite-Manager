@@ -9,17 +9,29 @@ if (!defined('ABSPATH')) exit;
 use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Hooks\EimChangeEvent;
 use EventsInviteManager\Services\ChildEventInvitationSync;
+use EventsInviteManager\Services\GuestRequestAnswers;
+use EventsInviteManager\Services\GuestRequestPhoto;
+use EventsInviteManager\Services\RsvpBundle;
+use EventsInviteManager\Services\RsvpBundleResolver;
+use EventsInviteManager\Services\RsvpBundleWriter;
 
 /**
- * Represents a frontend-submitted request to add a new person to a connection group.
+ * A guest's request to add another person to their invitation.
  *
- * Requests are created from the front-end RSVP form and must be approved by an admin
- * before the person is actually added as an invitee. On approval a full Invitee record
- * is created, the person is added to the connection group, and if an invitation group
- * context is present the new member is auto-RSVP'd as attending.
+ * Requests are sent from the guest dashboard (POST /request-guest) with the
+ * person's contact details, optionally a photo (GuestRequestPhoto) and their
+ * RSVP answers (see GuestRequestAnswers) and wait for an admin. On
+ * approval the person becomes an invitee, joins the invitation (and its
+ * connection group, when it has one) and their answers are saved as their
+ * RSVP, all in one transaction. Guests can cancel a request while it waits.
  */
 final class RequestedInviteeAddOn
 {
+    public const STATUS_PENDING   = 'pending';
+    public const STATUS_APPROVED  = 'approved';
+    public const STATUS_DENIED    = 'denied';
+    public const STATUS_CANCELLED = 'cancelled';
+
     public function __construct(
         public readonly int     $id,
         public readonly int     $connectionGroupId,
@@ -41,11 +53,40 @@ final class RequestedInviteeAddOn
         public readonly ?int    $approvedInviteeId,
         public readonly ?string $reviewedAt,
         public readonly string  $createdAt,
+        /** @var array<string,mixed> The person's RSVP answers (GuestRequestAnswers); empty when the request has none. */
+        public readonly array   $answers = [],
+        /** Who asked: the connection group's name, or the primary invitee's for a one-person invitation. */
+        public readonly string  $requestedBy = '',
+        public readonly ?int    $primaryInviteeId = null,
     ) {}
+
+    public function isPending(): bool
+    {
+        return $this->status === self::STATUS_PENDING;
+    }
+
+    public function statusLabel(): string
+    {
+        return match ($this->status) {
+            self::STATUS_APPROVED  => 'Approved',
+            self::STATUS_DENIED    => 'Denied',
+            self::STATUS_CANCELLED => 'Cancelled',
+            default                => 'Pending',
+        };
+    }
 
     public function fullName(): string
     {
         return trim($this->firstName . ' ' . $this->lastName);
+    }
+
+    /** The postal address on one line, or '' when none was given. */
+    public function addressLine(): string
+    {
+        return implode(', ', array_filter(
+            [$this->streetAddress, $this->city, trim($this->state . ' ' . $this->zipCode)],
+            static fn(string $part): bool => $part !== ''
+        ));
     }
 
     // -------------------------------------------------------------------------
@@ -56,21 +97,7 @@ final class RequestedInviteeAddOn
     {
         global $wpdb;
 
-        $table    = DatabaseManager::requestedInviteeAddOnsTable();
-        $cgTable  = DatabaseManager::inviteeConnectionGroupsTable();
-        $evTable  = DatabaseManager::eventsTable();
-
-        $row = $wpdb->get_row($wpdb->prepare(
-            "SELECT r.*,
-                    COALESCE(cg.name, '') AS connection_group_name,
-                    e.name                AS event_name
-             FROM {$table} r
-             LEFT JOIN {$cgTable} cg ON cg.id = r.connection_group_id
-             LEFT JOIN {$evTable} e  ON e.id  = r.event_id
-             WHERE r.id = %d
-             LIMIT 1",
-            $id
-        ));
+        $row = $wpdb->get_row($wpdb->prepare(self::selectSql() . ' WHERE r.id = %d LIMIT 1', $id));
 
         return $row ? self::fromRow($row) : null;
     }
@@ -86,51 +113,7 @@ final class RequestedInviteeAddOn
      */
     public static function listForAdmin(string $search, string $sort, string $order, string $field): array
     {
-        global $wpdb;
-
-        $table   = DatabaseManager::requestedInviteeAddOnsTable();
-        $cgTable = DatabaseManager::inviteeConnectionGroupsTable();
-        $evTable = DatabaseManager::eventsTable();
-
-        $allowedSorts = ['first_name', 'last_name', 'email', 'phone', 'connection_group_name', 'event_name', 'status', 'created_at'];
-        if (!in_array($sort, $allowedSorts, true)) {
-            $sort = 'created_at';
-        }
-        $direction  = strtolower($order) === 'asc' ? 'ASC' : 'DESC';
-        $sortColumn = match ($sort) {
-            'connection_group_name' => 'cg.name',
-            'event_name'            => 'e.name',
-            default                 => "r.{$sort}",
-        };
-
-        $where = '';
-        if ($search !== '') {
-            $like = '%' . $wpdb->esc_like($search) . '%';
-            $where = match ($field) {
-                'first_name'       => $wpdb->prepare("WHERE r.first_name LIKE %s", $like),
-                'last_name'        => $wpdb->prepare("WHERE r.last_name LIKE %s", $like),
-                'email'            => $wpdb->prepare("WHERE r.email LIKE %s", $like),
-                'phone'            => $wpdb->prepare("WHERE r.phone LIKE %s", $like),
-                'connection_group' => $wpdb->prepare("WHERE cg.name LIKE %s", $like),
-                'event'            => $wpdb->prepare("WHERE e.name LIKE %s", $like),
-                'status'           => $wpdb->prepare("WHERE r.status LIKE %s", $like),
-                default            => $wpdb->prepare(
-                    "WHERE r.first_name LIKE %s OR r.last_name LIKE %s OR r.email LIKE %s OR r.phone LIKE %s OR cg.name LIKE %s OR e.name LIKE %s",
-                    $like, $like, $like, $like, $like, $like
-                ),
-            };
-        }
-
-        $rows = $wpdb->get_results(
-            "SELECT r.*, COALESCE(cg.name, '') AS connection_group_name, e.name AS event_name
-             FROM {$table} r
-             LEFT JOIN {$cgTable} cg ON cg.id = r.connection_group_id
-             LEFT JOIN {$evTable} e  ON e.id  = r.event_id
-             {$where}
-             ORDER BY {$sortColumn} {$direction}"
-        );
-
-        return array_map(static fn(object $r) => self::fromRow($r), $rows ?? []);
+        return self::listWhere('1 = 1', $search, $sort, $order, $field);
     }
 
     /**
@@ -147,44 +130,45 @@ final class RequestedInviteeAddOn
      */
     public static function listForEvent(int $eventId, string $search, string $sort, string $order, string $field): array
     {
+        return self::listWhere('r.event_id = ' . $eventId, $search, $sort, $order, $field);
+    }
+
+    /** How many requests are waiting for an admin. */
+    public static function pendingCount(): int
+    {
         global $wpdb;
 
-        $table   = DatabaseManager::requestedInviteeAddOnsTable();
-        $cgTable = DatabaseManager::inviteeConnectionGroupsTable();
+        self::maybeCreateTable();
+        $table = DatabaseManager::requestedInviteeAddOnsTable();
 
-        $allowedSorts = ['first_name', 'last_name', 'email', 'phone', 'connection_group_name', 'status', 'created_at'];
-        if (!in_array($sort, $allowedSorts, true)) {
-            $sort = 'created_at';
-        }
-        $direction  = strtolower($order) === 'asc' ? 'ASC' : 'DESC';
-        $sortColumn = $sort === 'connection_group_name' ? 'cg.name' : "r.{$sort}";
+        return (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE status = %s", self::STATUS_PENDING));
+    }
 
-        $baseWhere = $wpdb->prepare("WHERE r.event_id = %d", $eventId);
+    /**
+     * One invitation's requests for its guests to see, oldest first: without
+     * cancelled ones, and without approved ones whose person has since been
+     * taken off the invitation.
+     *
+     * @param int $invitationGroupId
+     * @return self[]
+     */
+    public static function listForInvitation(int $invitationGroupId): array
+    {
+        global $wpdb;
 
-        if ($search !== '') {
-            $like  = '%' . $wpdb->esc_like($search) . '%';
-            $extra = match ($field) {
-                'first_name'       => $wpdb->prepare("AND r.first_name LIKE %s", $like),
-                'last_name'        => $wpdb->prepare("AND r.last_name LIKE %s", $like),
-                'email'            => $wpdb->prepare("AND r.email LIKE %s", $like),
-                'phone'            => $wpdb->prepare("AND r.phone LIKE %s", $like),
-                'connection_group' => $wpdb->prepare("AND cg.name LIKE %s", $like),
-                'status'           => $wpdb->prepare("AND r.status LIKE %s", $like),
-                default            => $wpdb->prepare(
-                    "AND (r.first_name LIKE %s OR r.last_name LIKE %s OR r.email LIKE %s OR r.phone LIKE %s OR cg.name LIKE %s)",
-                    $like, $like, $like, $like, $like
-                ),
-            };
-            $baseWhere .= ' ' . $extra;
-        }
+        $members = DatabaseManager::invitationGroupMembersTable();
 
-        $rows = $wpdb->get_results(
-            "SELECT r.*, COALESCE(cg.name, '') AS connection_group_name, NULL AS event_name
-             FROM {$table} r
-             LEFT JOIN {$cgTable} cg ON cg.id = r.connection_group_id
-             {$baseWhere}
-             ORDER BY {$sortColumn} {$direction}"
-        );
+        $rows = $wpdb->get_results($wpdb->prepare(
+            self::selectSql() . "
+             LEFT JOIN {$members} m ON m.group_id = r.invitation_group_id AND m.invitee_id = r.approved_invitee_id
+             WHERE r.invitation_group_id = %d
+               AND r.status <> %s
+               AND (r.status <> %s OR m.id IS NOT NULL)
+             ORDER BY r.id ASC",
+            $invitationGroupId,
+            self::STATUS_CANCELLED,
+            self::STATUS_APPROVED
+        ));
 
         return array_map(static fn(object $r) => self::fromRow($r), $rows ?? []);
     }
@@ -217,7 +201,8 @@ final class RequestedInviteeAddOn
             'zip_code'            => (string) ($data['zip_code'] ?? ''),
             'image_attachment_id' => (int) ($data['image_attachment_id'] ?? 0),
             'notes'               => (string) ($data['notes'] ?? ''),
-            'status'              => 'pending',
+            'answers'             => !empty($data['answers']) ? wp_json_encode($data['answers']) : null,
+            'status'              => self::STATUS_PENDING,
         ]);
 
         $id = $result ? (int) $wpdb->insert_id : false;
@@ -264,11 +249,16 @@ final class RequestedInviteeAddOn
     }
 
     /**
-     * Approves a request: creates the invitee, adds them to the connection group,
-     * optionally adds to event and auto-RSVPs via the invitation group.
+     * Approves a request: the person becomes an invitee, joins the invitation
+     * on the parent event and all its child events, and their answers are
+     * saved as their RSVP. All or nothing.
+     *
+     * Errors: not_found, already_approved, already_reviewed, invitation_missing,
+     * event_full, email_in_use, already_invited, answers_outdated (with
+     * `message`: which answer no longer fits) and *_failed for failed writes.
      *
      * @param int $id Request ID.
-     * @return array{success:bool, invitee_id?:int, error?:string}
+     * @return array{success:bool, invitee_id?:int, error?:string, message?:string}
      */
     public static function approve(int $id): array
     {
@@ -280,174 +270,252 @@ final class RequestedInviteeAddOn
         }
 
         // Only pending requests may be approved.
-        if ($request->status !== 'pending') {
-            return ['success' => false, 'error' => $request->status === 'approved' ? 'already_approved' : 'already_reviewed'];
+        if (!$request->isPending()) {
+            return ['success' => false, 'error' => $request->status === self::STATUS_APPROVED ? 'already_approved' : 'already_reviewed'];
         }
 
-        // Wrap all writes in a transaction so a mid-sequence failure leaves no
-        // partial state (e.g. invitee created but not added to the invitation group).
-        // Both the request row and the capacity count are locked with FOR UPDATE so
-        // two concurrent admin approvals cannot both pass their checks before either commits.
+        $resolver = new RsvpBundleResolver();
+        $code     = $request->invitationGroupId ? QrCode::findForGroup($request->invitationGroupId)?->confirmationCode : null;
+        $bundle   = $code !== null ? $resolver->resolve($code) : null;
+
+        if ($bundle === null || $bundle->rootGroup->id !== $request->invitationGroupId) {
+            return ['success' => false, 'error' => 'invitation_missing'];
+        }
+
         $wpdb->query('START TRANSACTION');
 
-        // Lock the request row so a second concurrent approval is forced to wait.
-        // If the row is no longer 'pending' by the time we acquire the lock (because
-        // the first approval already committed), bail out before writing anything.
-        $riarTable  = DatabaseManager::requestedInviteeAddOnsTable();
-        $lockedId   = $wpdb->get_var(
-            $wpdb->prepare(
-                "SELECT id FROM {$riarTable} WHERE id = %d AND status = 'pending' FOR UPDATE",
-                $id
-            )
-        );
-        if ($lockedId === null) {
+        // Locks come first, in the order every other writer takes them: the
+        // invitation's groups (an RSVP being saved right now), then the request
+        // (a second approval, a denial or the guest cancelling).
+        (new RsvpBundleWriter())->lockGroups($bundle);
+
+        $riarTable = DatabaseManager::requestedInviteeAddOnsTable();
+        $lockedId  = $wpdb->get_var($wpdb->prepare(
+            "SELECT id FROM {$riarTable} WHERE id = %d AND status = %s FOR UPDATE",
+            $id,
+            self::STATUS_PENDING
+        ));
+
+        $result = $lockedId === null
+            ? ['success' => false, 'error' => 'already_reviewed']
+            : self::approveLocked($id, $resolver, $bundle);
+
+        if (!$result['success']) {
             $wpdb->query('ROLLBACK');
-            return ['success' => false, 'error' => 'already_reviewed'];
+            return $result;
         }
 
-        // Re-check capacity inside the transaction so concurrent approvals are serialised.
-        if ($request->eventId) {
-            $event = Event::find($request->eventId);
-            if ($event && $event->maxInvitees !== null) {
-                $inviteeTable = DatabaseManager::eventInviteesTable();
-                $currentCount = (int) $wpdb->get_var(
-                    $wpdb->prepare(
-                        "SELECT COUNT(*) FROM {$inviteeTable} WHERE event_id = %d FOR UPDATE",
-                        $request->eventId
-                    )
-                );
-                if ($currentCount >= $event->maxInvitees) {
-                    $wpdb->query('ROLLBACK');
-                    return ['success' => false, 'error' => 'event_full'];
-                }
+        if ($wpdb->query('COMMIT') === false) {
+            $wpdb->query('ROLLBACK');
+            return ['success' => false, 'error' => 'update_failed'];
+        }
+
+        EimChangeEvent::dispatch(EimChangeEvent::TYPE_REQUESTED_ADD_ON, EimChangeEvent::EDITED, self::find($id));
+
+        return $result;
+    }
+
+    /**
+     * approve()'s writes. The caller holds the locks and rolls back on failure.
+     *
+     * @return array{success:bool, invitee_id?:int, error?:string, message?:string}
+     */
+    private static function approveLocked(int $id, RsvpBundleResolver $resolver, RsvpBundle $bundle): array
+    {
+        global $wpdb;
+
+        $request = self::find($id); // re-read: an admin may have just corrected it
+        $event   = $bundle->rootEvent;
+        $group   = $bundle->rootGroup;
+
+        if ($event->maxInvitees !== null) {
+            $eventInviteesTable = DatabaseManager::eventInviteesTable();
+            $currentCount       = (int) $wpdb->get_var($wpdb->prepare(
+                "SELECT COUNT(*) FROM {$eventInviteesTable} WHERE event_id = %d FOR UPDATE",
+                $event->id
+            ));
+            if ($currentCount >= $event->maxInvitees) {
+                return ['success' => false, 'error' => 'event_full'];
             }
         }
 
-        // Reuse existing invitee if one with this email already exists.
-        $inviteeTable = DatabaseManager::inviteesTable();
-        $existingId   = (int) $wpdb->get_var(
-            $wpdb->prepare("SELECT id FROM {$inviteeTable} WHERE email = %s LIMIT 1", $request->email)
-        );
-
-        if ($existingId > 0) {
-            $inviteeId = $existingId;
-        } else {
-            $inviteeId = Invitee::create([
-                'first_name'          => $request->firstName,
-                'last_name'           => $request->lastName,
-                'email'               => $request->email,
-                'phone'               => $request->phone,
-                'street_address'      => $request->streetAddress,
-                'city'                => $request->city,
-                'state'               => $request->state,
-                'zip_code'            => $request->zipCode,
-                'image_attachment_id' => $request->imageAttachmentId,
-            ]);
-
-            if (!$inviteeId) {
-                $wpdb->query('ROLLBACK');
-                return ['success' => false, 'error' => 'create_failed'];
-            }
+        $person = self::resolveInvitee($request, $event->id);
+        if (!isset($person['invitee_id'])) {
+            return $person;
         }
+        $inviteeId = $person['invitee_id'];
 
-        // Add to connection group (INSERT IGNORE handles duplicates).
-        if (!ConnectionGroup::addMember($request->connectionGroupId, $inviteeId)) {
-            $wpdb->query('ROLLBACK');
+        // A one-person invitation has no connection group (ID 0).
+        if ($request->connectionGroupId > 0
+            && ConnectionGroup::find($request->connectionGroupId) !== null
+            && !ConnectionGroup::addMember($request->connectionGroupId, $inviteeId)) {
             return ['success' => false, 'error' => 'connection_group_add_failed'];
         }
 
-        // If a specific event context was saved, add to event invitees.
-        if ($request->eventId && !Invitee::addToEvent($inviteeId, $request->eventId)) {
-            $wpdb->query('ROLLBACK');
-            return ['success' => false, 'error' => 'event_add_failed'];
+        // Adds them (pending) to the invitation and its inherited child
+        // invitations, with the same position on each.
+        if (!ChildEventInvitationSync::addMemberWithSync($group->id, $inviteeId, $event->id, withinTransaction: true)['success']) {
+            return ['success' => false, 'error' => 'invitation_group_add_failed'];
         }
 
-        // If an invitation group was saved, auto-RSVP as attending.
-        if ($request->invitationGroupId) {
-            // Append at the end of the group's order — this invitee was just
-            // created moments ago, so there's no pre-planned connection-group
-            // position to inherit.
-            $sortOrder = InvitationGroup::nextMemberSortOrder((int) $request->invitationGroupId);
+        if ($request->answers !== []) {
+            $answers = new GuestRequestAnswers();
+            $current = $resolver->resolve($bundle->code);
+            $saved   = $current !== null
+                ? $answers->apply($current, $request->answers, $inviteeId, $request->firstName, $request->lastName)
+                : ['success' => false, 'errors' => []];
 
-            $inserted = $wpdb->query($wpdb->prepare(
-                "INSERT IGNORE INTO " . DatabaseManager::invitationGroupMembersTable() . "
-                 (group_id, invitee_id, rsvp_status, registered_at, sort_order)
-                 VALUES (%d, %d, 'attending', %s, %d)",
-                $request->invitationGroupId,
-                $inviteeId,
-                current_time('mysql'),
-                $sortOrder
-            ));
-
-            if ($inserted === false) {
-                $wpdb->query('ROLLBACK');
-                return ['success' => false, 'error' => 'invitation_group_add_failed'];
+            if ($saved['errors'] !== []) {
+                return ['success' => false, 'error' => 'answers_outdated', 'message' => implode(' ', array_unique(array_values($saved['errors'])))];
             }
 
-            // Make the newly-approved guest eligible for any of this event's
-            // linked child events too (as pending — child RSVP status is always
-            // independent, never copied from this attending status). Checked
-            // and rolled back on failure like every other step here, so the
-            // guest is never left attending on the parent but missing from
-            // its children.
-            if ($request->eventId) {
-                $syncResult = ChildEventInvitationSync::addMemberWithSync(
-                    (int) $request->invitationGroupId,
-                    $inviteeId,
-                    (int) $request->eventId,
-                    withinTransaction: true
-                );
-
-                if (!$syncResult['success']) {
-                    $wpdb->query('ROLLBACK');
-                    return ['success' => false, 'error' => 'child_event_sync_failed'];
-                }
+            $fresh = $saved['success'] ? $resolver->resolve($bundle->code) : null;
+            if ($fresh === null || !$answers->verify($fresh, $saved['plan'])) {
+                return ['success' => false, 'error' => 'answers_failed'];
             }
+        } elseif (!InvitationGroup::updateMemberRsvp($group->id, $inviteeId, InvitationGroup::RSVP_ATTENDING)) {
+            return ['success' => false, 'error' => 'answers_failed'];
         }
 
-        // Mark request approved.
         $updated = $wpdb->update(
             DatabaseManager::requestedInviteeAddOnsTable(),
             [
-                'status'              => 'approved',
+                'status'              => self::STATUS_APPROVED,
                 'approved_invitee_id' => $inviteeId,
                 'reviewed_at'         => current_time('mysql'),
             ],
             ['id' => $id]
         );
 
-        if ($updated === false) {
-            $wpdb->query('ROLLBACK');
-            return ['success' => false, 'error' => 'update_failed'];
-        }
-
-        $wpdb->query('COMMIT');
-
-        EimChangeEvent::dispatch(EimChangeEvent::TYPE_REQUESTED_ADD_ON, EimChangeEvent::EDITED, self::find($id));
-
-        return ['success' => true, 'invitee_id' => $inviteeId];
+        return $updated === false
+            ? ['success' => false, 'error' => 'update_failed']
+            : ['success' => true, 'invitee_id' => $inviteeId];
     }
 
     /**
-     * Marks a request as denied without removing it from the list.
+     * The invitee a request is for: a new one, or the existing profile when
+     * the email and name both match someone who isn't on the event yet (who
+     * then also gets any contact details they didn't have). Never
+     * matched by a blank email (several invitees have none), and an email that
+     * belongs to somebody else is refused rather than attaching that person.
      *
-     * @param int $id
-     * @return bool
+     * @return array{invitee_id?:int, success?:bool, error?:string}
      */
-    public static function deny(int $id): bool
+    private static function resolveInvitee(self $request, int $eventId): array
     {
         global $wpdb;
 
-        $result = $wpdb->update(
-            DatabaseManager::requestedInviteeAddOnsTable(),
-            ['status' => 'denied', 'reviewed_at' => current_time('mysql')],
-            ['id' => $id]
-        );
+        if ($request->email !== '') {
+            $inviteesTable = DatabaseManager::inviteesTable();
+            $existingId    = (int) $wpdb->get_var(
+                $wpdb->prepare("SELECT id FROM {$inviteesTable} WHERE email = %s ORDER BY id ASC LIMIT 1", $request->email)
+            );
+            $existing = $existingId > 0 ? Invitee::find($existingId) : null;
 
-        $ok = $result !== false;
+            if ($existing !== null) {
+                if (mb_strtolower($existing->fullName()) !== mb_strtolower($request->fullName())) {
+                    return ['success' => false, 'error' => 'email_in_use'];
+                }
+                if (Invitee::findForEvent($existing->id, $eventId) !== null) {
+                    return ['success' => false, 'error' => 'already_invited'];
+                }
+
+                return self::addMissingDetails($existing, $request)
+                    ? ['invitee_id' => $existing->id]
+                    : ['success' => false, 'error' => 'update_failed'];
+            }
+        }
+
+        $inviteeId = Invitee::create([
+            'first_name'          => $request->firstName,
+            'last_name'           => $request->lastName,
+            'email'               => $request->email,
+            'phone'               => $request->phone,
+            'street_address'      => $request->streetAddress,
+            'city'                => $request->city,
+            'state'               => $request->state,
+            'zip_code'            => $request->zipCode,
+            'image_attachment_id' => $request->imageAttachmentId,
+        ]);
+
+        return $inviteeId ? ['invitee_id' => $inviteeId] : ['success' => false, 'error' => 'create_failed'];
+    }
+
+    /**
+     * Gives an existing profile the details from the request that it has none
+     * of. Nothing on it is replaced, and an address is taken only as a whole.
+     */
+    private static function addMissingDetails(Invitee $existing, self $request): bool
+    {
+        $details = [
+            'phone'               => $existing->phone === '' ? $request->phone : '',
+            'image_attachment_id' => $existing->imageAttachmentId === 0 ? $request->imageAttachmentId : 0,
+        ];
+
+        if ($existing->streetAddress . $existing->city . $existing->state . $existing->zipCode === '') {
+            $details += [
+                'street_address' => $request->streetAddress,
+                'city'           => $request->city,
+                'state'          => $request->state,
+                'zip_code'       => $request->zipCode,
+            ];
+        }
+
+        return Invitee::update($existing->id, array_filter($details, static fn(string|int $value): bool => $value !== '' && $value !== 0));
+    }
+
+    /**
+     * Denies a pending request, keeping it in the list.
+     *
+     * @param int $id
+     * @return bool False when it isn't pending (any more) or the write failed.
+     */
+    public static function deny(int $id): bool
+    {
+        return self::closePending($id, self::STATUS_DENIED);
+    }
+
+    /**
+     * Cancels a pending request at its guest's wish. Their guest's photo is
+     * deleted; the rest stays in the list for the admin.
+     *
+     * @param int $id
+     * @param int $invitationGroupId The guest's own invitation; other invitations' requests are never touched.
+     * @return bool False when it isn't theirs, isn't pending (any more) or the write failed.
+     */
+    public static function cancel(int $id, int $invitationGroupId): bool
+    {
+        if (!self::closePending($id, self::STATUS_CANCELLED, $invitationGroupId)) {
+            return false;
+        }
+
+        $photo = self::find($id)?->imageAttachmentId ?? 0;
+        if ($photo > 0 && self::update($id, ['image_attachment_id' => 0])) {
+            GuestRequestPhoto::deleteIfUnused($photo);
+        }
+
+        return true;
+    }
+
+    private static function closePending(int $id, string $status, ?int $invitationGroupId = null): bool
+    {
+        global $wpdb;
+
+        $where = ['id' => $id, 'status' => self::STATUS_PENDING];
+        if ($invitationGroupId !== null) {
+            $where['invitation_group_id'] = $invitationGroupId;
+        }
+
+        $ok = (int) $wpdb->update(
+            DatabaseManager::requestedInviteeAddOnsTable(),
+            ['status' => $status, 'reviewed_at' => current_time('mysql')],
+            $where
+        ) === 1;
+
         if ($ok) {
             EimChangeEvent::dispatch(EimChangeEvent::TYPE_REQUESTED_ADD_ON, EimChangeEvent::EDITED, self::find($id));
         }
+
         return $ok;
     }
 
@@ -465,6 +533,7 @@ final class RequestedInviteeAddOn
         $result   = $wpdb->delete(DatabaseManager::requestedInviteeAddOnsTable(), ['id' => $id]);
         $ok       = $result !== false;
         if ($ok && $snapshot !== null) {
+            GuestRequestPhoto::deleteIfUnused($snapshot->imageAttachmentId);
             EimChangeEvent::dispatch(EimChangeEvent::TYPE_REQUESTED_ADD_ON, EimChangeEvent::DELETED, $snapshot);
         }
         return $ok;
@@ -479,7 +548,15 @@ final class RequestedInviteeAddOn
     public static function deleteForEvent(int $eventId): void
     {
         global $wpdb;
-        $wpdb->delete(DatabaseManager::requestedInviteeAddOnsTable(), ['event_id' => $eventId], ['%d']);
+
+        $table  = DatabaseManager::requestedInviteeAddOnsTable();
+        $photos = $wpdb->get_col($wpdb->prepare("SELECT image_attachment_id FROM {$table} WHERE event_id = %d AND image_attachment_id > 0", $eventId));
+
+        $wpdb->delete($table, ['event_id' => $eventId], ['%d']);
+
+        foreach ($photos as $photo) {
+            GuestRequestPhoto::deleteIfUnused((int) $photo);
+        }
     }
 
     /**
@@ -516,6 +593,7 @@ final class RequestedInviteeAddOn
             zip_code             VARCHAR(20)         NOT NULL DEFAULT '',
             image_attachment_id  BIGINT(20) UNSIGNED NOT NULL DEFAULT 0,
             notes                TEXT,
+            answers              LONGTEXT            NULL DEFAULT NULL,
             status               VARCHAR(10)         NOT NULL DEFAULT 'pending',
             approved_invitee_id  BIGINT(20) UNSIGNED NULL DEFAULT NULL,
             reviewed_at          DATETIME            NULL DEFAULT NULL,
@@ -535,6 +613,55 @@ final class RequestedInviteeAddOn
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
+
+    /** Who asked, as shown and sorted by in the admin lists. */
+    private const REQUESTED_BY_SQL = "COALESCE(NULLIF(cg.name, ''), TRIM(CONCAT(p.first_name, ' ', p.last_name)), '')";
+
+    private static function selectSql(): string
+    {
+        return 'SELECT r.*, COALESCE(cg.name, \'\') AS connection_group_name, e.name AS event_name,
+                       ' . self::REQUESTED_BY_SQL . ' AS requested_by, g.primary_invitee_id
+                FROM ' . DatabaseManager::requestedInviteeAddOnsTable() . ' r
+                LEFT JOIN ' . DatabaseManager::inviteeConnectionGroupsTable() . ' cg ON cg.id = r.connection_group_id
+                LEFT JOIN ' . DatabaseManager::eventsTable() . ' e ON e.id = r.event_id
+                LEFT JOIN ' . DatabaseManager::invitationGroupsTable() . ' g ON g.id = r.invitation_group_id
+                LEFT JOIN ' . DatabaseManager::inviteesTable() . ' p ON p.id = g.primary_invitee_id';
+    }
+
+    /**
+     * @param string $where Trusted SQL condition on the request row (r).
+     * @return self[]
+     */
+    private static function listWhere(string $where, string $search, string $sort, string $order, string $field): array
+    {
+        global $wpdb;
+
+        $sortColumn = match ($sort) {
+            'first_name', 'last_name', 'email', 'phone', 'status' => 'r.' . $sort,
+            'connection_group_name' => self::REQUESTED_BY_SQL,
+            'event_name'            => 'e.name',
+            default                 => 'r.created_at',
+        };
+        $direction = strtolower($order) === 'asc' ? 'ASC' : 'DESC';
+
+        if ($search !== '') {
+            $columns = match ($field) {
+                'first_name', 'last_name', 'email', 'phone', 'status' => ['r.' . $field],
+                'connection_group' => [self::REQUESTED_BY_SQL],
+                'event'            => ['e.name'],
+                default            => ['r.first_name', 'r.last_name', "CONCAT(r.first_name, ' ', r.last_name)", 'r.email', 'r.phone', self::REQUESTED_BY_SQL, 'e.name'],
+            };
+            $like   = '%' . $wpdb->esc_like($search) . '%';
+            $where .= ' AND (' . implode(' OR ', array_map(
+                static fn(string $column): string => $column . $wpdb->prepare(' LIKE %s', $like),
+                $columns
+            )) . ')';
+        }
+
+        $rows = $wpdb->get_results(self::selectSql() . " WHERE {$where} ORDER BY {$sortColumn} {$direction}, r.id {$direction}"); // phpcs:ignore
+
+        return array_map(static fn(object $r) => self::fromRow($r), $rows ?? []);
+    }
 
     private static function fromRow(object $row): self
     {
@@ -559,6 +686,17 @@ final class RequestedInviteeAddOn
             approvedInviteeId:   isset($row->approved_invitee_id) && $row->approved_invitee_id !== null ? (int) $row->approved_invitee_id : null,
             reviewedAt:          isset($row->reviewed_at) ? (string) $row->reviewed_at : null,
             createdAt:           (string) $row->created_at,
+            answers:             self::decodeAnswers($row->answers ?? null),
+            requestedBy:         (string) ($row->requested_by ?? ''),
+            primaryInviteeId:    isset($row->primary_invitee_id) ? (int) $row->primary_invitee_id : null,
         );
+    }
+
+    /** @return array<string,mixed> */
+    private static function decodeAnswers(?string $json): array
+    {
+        $answers = $json !== null && $json !== '' ? json_decode($json, true) : null;
+
+        return is_array($answers) ? $answers : [];
     }
 }

@@ -8,6 +8,7 @@ if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Admin\AbstractAdminPage;
 use EventsInviteManager\Admin\AdminMenu;
+use EventsInviteManager\Admin\RendersGuestRequests;
 use EventsInviteManager\Email\EmailService;
 use EventsInviteManager\Models\Category;
 use EventsInviteManager\Models\ConnectionGroup;
@@ -24,6 +25,8 @@ use EventsInviteManager\Models\RequestedInviteeAddOn;
 use EventsInviteManager\Models\RsvpArrival;
 use EventsInviteManager\Models\RsvpStay;
 use EventsInviteManager\Services\ChildEventInvitationSync;
+use EventsInviteManager\Services\CsvWriter;
+use EventsInviteManager\Services\GuestText;
 use EventsInviteManager\Services\QrCodeService;
 
 /**
@@ -31,6 +34,8 @@ use EventsInviteManager\Services\QrCodeService;
  */
 final class EventsPage extends AbstractAdminPage
 {
+    use RendersGuestRequests;
+
     /** @var EmailService Sends invite emails. */
     private EmailService  $emailService;
 
@@ -1563,38 +1568,41 @@ final class EventsPage extends AbstractAdminPage
         $out = fopen('php://output', 'w');
 
         // ── Event Details ──────────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'EVENT DETAILS']);
-        fputcsv($out, ['Name',          $event->name]);
-        fputcsv($out, ['Description',   $event->description]);
-        fputcsv($out, ['Start Date',    $event->startDatetime ?? '']);
-        fputcsv($out, ['End Date',      $event->endDatetime   ?? '']);
-        fputcsv($out, ['Timezone',      $event->timezone]);
-        fputcsv($out, ['Calendar Span Start Date', $event->calendarSpanStartDate ?? '']);
-        fputcsv($out, ['Calendar Span End Date',   $event->calendarSpanEndDate   ?? '']);
-        fputcsv($out, ['Calendar Span Title',      $event->calendarSpanTitle]);
-        fputcsv($out, ['Calendar Span Description', $event->calendarSpanDescription]);
-        fputcsv($out, ['RSVP Start',    $event->rsvpStartDatetime ?? '']);
-        fputcsv($out, ['RSVP Deadline', $event->rsvpDeadline ?? '']);
-        fputcsv($out, ['Before RSVP Start Page ID', $event->rsvpBeforeStartPageId !== null ? (string) $event->rsvpBeforeStartPageId : '']);
-        fputcsv($out, ['Max Invitees',  $event->maxInvitees !== null ? (string) $event->maxInvitees : 'Unlimited']);
+        CsvWriter::row($out, ['SECTION', 'EVENT DETAILS']);
+        CsvWriter::row($out, ['Name',          $event->name]);
+        CsvWriter::row($out, ['Description',   $event->description]);
+        CsvWriter::row($out, ['Start Date',    $event->startDatetime ?? '']);
+        CsvWriter::row($out, ['End Date',      $event->endDatetime   ?? '']);
+        CsvWriter::row($out, ['Timezone',      $event->timezone]);
+        CsvWriter::row($out, ['Calendar Span Start Date', $event->calendarSpanStartDate ?? '']);
+        CsvWriter::row($out, ['Calendar Span End Date',   $event->calendarSpanEndDate   ?? '']);
+        CsvWriter::row($out, ['Calendar Span Title',      $event->calendarSpanTitle]);
+        CsvWriter::row($out, ['Calendar Span Description', $event->calendarSpanDescription]);
+        CsvWriter::row($out, ['RSVP Start',    $event->rsvpStartDatetime ?? '']);
+        CsvWriter::row($out, ['RSVP Deadline', $event->rsvpDeadline ?? '']);
+        CsvWriter::row($out, ['Before RSVP Start Page ID', $event->rsvpBeforeStartPageId !== null ? (string) $event->rsvpBeforeStartPageId : '']);
+        CsvWriter::row($out, ['Max Invitees',  $event->maxInvitees !== null ? (string) $event->maxInvitees : 'Unlimited']);
         $venue = $event->venueId ? Location::find($event->venueId) : null;
-        fputcsv($out, ['Venue Name',    $venue ? $venue->name : '']);
-        fputcsv($out, ['Venue Address', $venue ? $venue->formattedAddress() : '']);
-        fputcsv($out, []);
+        CsvWriter::row($out, ['Venue Name',    $venue ? $venue->name : '']);
+        CsvWriter::row($out, ['Venue Address', $venue ? $venue->formattedAddress() : '']);
+        CsvWriter::row($out, []);
 
         // ── Invited Invitees ───────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'INVITED INVITEES']);
-        fputcsv($out, [
+        CsvWriter::row($out, ['SECTION', 'INVITED INVITEES']);
+        CsvWriter::row($out, [
             'Group ID', 'Confirmation Code', 'QR Image URL', 'QR SVG URL', 'QR PNG URL', 'Is Primary',
             'First Name', 'Last Name', 'Email', 'Phone',
             'RSVP Status', 'Registered At',
-            'Food Selection', 'Beverage Selection', 'Dietary Notes', 'Lodging Selection',
+            'Food Selection', 'Beverage Selection', 'Dietary Restrictions', 'Dietary Notes', 'Lodging Selection',
             'Anticipated Arrival', 'Arrival Date', 'Arrival Time', 'Arrival Time Zone', 'Staying At',
+            'RSVP Notes',
         ]);
         foreach ($groups as [$group, $qrCode, $members]) {
+            // One note per invitation, repeated for each guest so it survives sorting.
+            $rsvpNotes = $this->noteGroupFor($group)->rsvpNotes;
             foreach ($members as $member) {
                 $isPrimary = $member->id === $group->primaryInviteeId;
-                fputcsv($out, [
+                CsvWriter::row($out, [
                     $group->id,
                     $qrCode?->confirmationCode ?? '',
                     $qrCode?->imageUrl() ?? '',
@@ -1609,20 +1617,22 @@ final class EventsPage extends AbstractAdminPage
                     $member->registeredAt ?? '',
                     $member->foodOptionId    ? ($foodById[$member->foodOptionId]    ?? $member->foodOptionId)    : '',
                     $member->beverageOptionId ? ($bevById[$member->beverageOptionId] ?? $member->beverageOptionId) : '',
+                    $member->dietaryRestrictionsLabel(),
                     $member->dietaryNotes ?? '',
                     $this->lodgingLabelForMember($member, $lodgingById),
                     ...$this->arrivalCsvColumns($group, $member->id),
                     $this->stayLabelFor($group, $member->id),
+                    $rsvpNotes,
                 ]);
             }
         }
-        fputcsv($out, []);
+        CsvWriter::row($out, []);
 
         // ── Messages ───────────────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'MESSAGES']);
-        fputcsv($out, ['Group ID', 'Confirmation Code', 'Direction', 'Message', 'Is Read', 'Sent At']);
+        CsvWriter::row($out, ['SECTION', 'MESSAGES']);
+        CsvWriter::row($out, ['Group ID', 'Confirmation Code', 'Direction', 'Message', 'Is Read', 'Sent At']);
         foreach ($allMessages as $msg) {
-            fputcsv($out, [
+            CsvWriter::row($out, [
                 $msg['group_id'],
                 $msg['confirmation_code'],
                 $msg['is_admin_reply'] ? 'Admin Reply' : 'Invitee',
@@ -1631,11 +1641,11 @@ final class EventsPage extends AbstractAdminPage
                 $msg['created_at'],
             ]);
         }
-        fputcsv($out, []);
+        CsvWriter::row($out, []);
 
         // ── Registry: Claimed ─────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'REGISTRY - CLAIMED ITEMS']);
-        fputcsv($out, ['Gift Name', 'Description', 'Price', 'Purchased By (Group ID)', 'Purchased By (Confirmation Code)', 'Purchased At']);
+        CsvWriter::row($out, ['SECTION', 'REGISTRY - CLAIMED ITEMS']);
+        CsvWriter::row($out, ['Gift Name', 'Description', 'Price', 'Purchased By (Group ID)', 'Purchased By (Confirmation Code)', 'Purchased At']);
         foreach ($gifts as $gift) {
             $p = $purchaseMap[$gift->id] ?? null;
             if (empty($p['is_purchased'])) continue;
@@ -1644,7 +1654,7 @@ final class EventsPage extends AbstractAdminPage
             foreach ($groups as [$g, $qr, $_m]) {
                 if ($g->id === $ownerGroupId) { $ownerCode = $qr?->confirmationCode ?? ''; break; }
             }
-            fputcsv($out, [
+            CsvWriter::row($out, [
                 $gift->name,
                 $gift->description,
                 $gift->formattedPrice(),
@@ -1653,15 +1663,15 @@ final class EventsPage extends AbstractAdminPage
                 $p['purchased_at'] ?? '',
             ]);
         }
-        fputcsv($out, []);
+        CsvWriter::row($out, []);
 
         // ── Registry: Available ────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'REGISTRY - AVAILABLE ITEMS']);
-        fputcsv($out, ['Gift Name', 'Description', 'Price', 'Website URL']);
+        CsvWriter::row($out, ['SECTION', 'REGISTRY - AVAILABLE ITEMS']);
+        CsvWriter::row($out, ['Gift Name', 'Description', 'Price', 'Website URL']);
         foreach ($gifts as $gift) {
             $p = $purchaseMap[$gift->id] ?? null;
             if (!empty($p['is_purchased'])) continue;
-            fputcsv($out, [$gift->name, $gift->description, $gift->formattedPrice(), $gift->websiteUrl]);
+            CsvWriter::row($out, [$gift->name, $gift->description, $gift->formattedPrice(), $gift->websiteUrl]);
         }
 
         // ── Notes ──────────────────────────────────────────────────────────────
@@ -1715,6 +1725,8 @@ final class EventsPage extends AbstractAdminPage
                     'food_selection'   => $m->foodOptionId ? ($foodById[$m->foodOptionId] ?? null) : null,
                     'beverage_option_id'  => $m->beverageOptionId,
                     'beverage_selection'  => $m->beverageOptionId ? ($bevById[$m->beverageOptionId] ?? null) : null,
+                    'is_vegetarian'    => $m->isVegetarian,
+                    'is_gluten_free'   => $m->isGlutenFree,
                     'dietary_notes'    => $m->dietaryNotes,
                     'lodging_selection'=> $this->lodgingLabelForMember($m, $lodgingById) ?: null,
                     'lodging_confirmed_at' => $m->lodgingConfirmedAt,
@@ -1996,7 +2008,7 @@ final class EventsPage extends AbstractAdminPage
      *
      *   Wedding Ceremony: Attending
      *     Meal: Herb Chicken · Drink: Sparkling Wine
-     *     Dietary: Shellfish allergy
+     *     Dietary: Vegetarian, Gluten-Free · Shellfish allergy
      *   Send Off Brunch: Not attending
      *
      * Empty for a standalone event (the popup's own rows already cover it).
@@ -2024,7 +2036,8 @@ final class EventsPage extends AbstractAdminPage
             if (!empty($choices)) {
                 $lines[] = '  ' . implode(' · ', $choices);
             }
-            $lines[] = '  Dietary: ' . (trim($member->dietaryNotes) !== '' ? $member->dietaryNotes : 'None');
+            $dietary = array_filter([$member->dietaryRestrictionsLabel(), trim($member->dietaryNotes)], static fn(string $v): bool => $v !== '');
+            $lines[] = '  Dietary: ' . ($dietary !== [] ? implode(' · ', $dietary) : 'None');
         }
 
         return implode("\n", $lines);
@@ -2089,6 +2102,17 @@ final class EventsPage extends AbstractAdminPage
         }
 
         return $stay->label($this->lodgingNameCache[$stay->lodgingEventId]);
+    }
+
+    /**
+     * The group holding the invitation's note for the couple: one per
+     * invitation, so a child event's group reads its parent's.
+     */
+    private function noteGroupFor(InvitationGroup $group): InvitationGroup
+    {
+        return $group->inheritedFromGroupId !== null
+            ? (InvitationGroup::find($group->inheritedFromGroupId) ?? $group)
+            : $group;
     }
 
     /** @return string[] Anticipated Arrival, Arrival Date, Arrival Time, Arrival Time Zone. */
@@ -2381,7 +2405,7 @@ final class EventsPage extends AbstractAdminPage
         $eventId           = (int) ($_POST['event_id'] ?? 0);
         $groupId           = (int) ($_POST['group_id'] ?? 0);
         $invitationGroupId = (int) ($_POST['invitation_group_id'] ?? 0);
-        $message           = sanitize_textarea_field(wp_unslash($_POST['message'] ?? ''));
+        $message           = GuestText::clean(wp_unslash($_POST['message'] ?? ''));
 
         if (!$eventId || (!$groupId && !$invitationGroupId) || $message === '') {
             wp_send_json_error('Missing required fields.');
@@ -4084,7 +4108,7 @@ final class EventsPage extends AbstractAdminPage
     private function sanitizeEventGroupSortKey(string $key): string
     {
         $key = sanitize_key($key);
-        return in_array($key, ['name', 'connection_group', 'email', 'has_address', 'members', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $key : 'name';
+        return in_array($key, ['name', 'connection_group', 'email', 'has_address', 'members', 'invite_sent', 'attending', 'guest_requests', 'rsvp_notes'], true) ? $key : 'name';
     }
 
     private function sanitizeEventGiftSortKey(string $key): string
@@ -4102,7 +4126,7 @@ final class EventsPage extends AbstractAdminPage
     private function sanitizeEventGroupFieldKey(string $field): string
     {
         $field = sanitize_key($field);
-        return in_array($field, ['name', 'connection_group', 'email', 'invite_sent', 'attending', 'rsvp_notes'], true) ? $field : '';
+        return in_array($field, ['name', 'connection_group', 'email', 'invite_sent', 'attending', 'guest_requests', 'rsvp_notes'], true) ? $field : '';
     }
 
     private function sanitizeEventGiftFieldKey(string $field): string
@@ -4181,7 +4205,9 @@ final class EventsPage extends AbstractAdminPage
      */
     private function rsvpDetailsAttribute(array $payload): string
     {
-        return esc_attr((string) wp_json_encode($payload));
+        // Hex-encoded, because esc_attr() leaves an "&amp;" or "&quot;" a guest
+        // typed as it is, and the browser would decode it inside the JSON.
+        return esc_attr((string) wp_json_encode($payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT));
     }
 
     /**
@@ -4287,6 +4313,7 @@ final class EventsPage extends AbstractAdminPage
                     ['label' => 'Registered',    'value' => $this->formatAdminDateTime($member->registeredAt)],
                     ['label' => 'Food',          'value' => $foodLabel ?: ''],
                     ['label' => 'Beverage',      'value' => $beverageLabel ?: ''],
+                    ['label' => 'Dietary Restrictions', 'value' => $member->dietaryRestrictionsLabel()],
                     ['label' => 'Dietary Notes', 'value' => $member->dietaryNotes],
                     ['label' => 'Anticipated Arrival', 'value' => $arrivalLabel],
                     ['label' => 'Staying At', 'value' => $stayLabel],
@@ -4386,7 +4413,7 @@ final class EventsPage extends AbstractAdminPage
 
         // The note guests leave for the couple: one per invitation, stored on
         // the parent's group (a child event's group reads its parent's).
-        $noteGroup = $group->inheritedFromGroupId !== null ? (InvitationGroup::find($group->inheritedFromGroupId) ?? $group) : $group;
+        $noteGroup = $this->noteGroupFor($group);
         $noteRows  = [['label' => 'RSVP Notes', 'value' => $noteGroup->rsvpNotes]];
         if (trim($noteGroup->rsvpNotes) !== '' && $noteGroup->rsvpNotesUpdatedAt) {
             $noteRows[] = ['label' => 'Notes Updated', 'value' => $this->formatAdminDateTime($noteGroup->rsvpNotesUpdatedAt)];
@@ -4454,7 +4481,8 @@ final class EventsPage extends AbstractAdminPage
                 if ($event->beverageOptionsEnabled || $bevLabel !== '') {
                     $rows[] = ['label' => 'Beverage', 'value' => $bevLabel];
                 }
-                // Dietary needs are a required answer: empty means "none".
+                // Dietary needs are optional on the RSVP form: blank means none.
+                $rows[] = ['label' => 'Dietary Restrictions', 'value' => $m->dietaryRestrictionsLabel() ?: 'None'];
                 $rows[] = ['label' => 'Dietary Notes', 'value' => trim($m->dietaryNotes) !== '' ? $m->dietaryNotes : 'None'];
             }
             $rows[] = ['label' => 'Anticipated Arrival', 'value' => $this->arrivalLabelFor($group, $m->id)];
@@ -4557,6 +4585,9 @@ final class EventsPage extends AbstractAdminPage
                             $label = strtolower(implode(', ', $parts));
                         }
                         return str_contains($label, $needle);
+
+                    case 'guest_requests':
+                        return str_contains($group->allowGuestRequests ? 'on' : 'off', $needle);
 
                     case 'rsvp_notes':
                         return str_contains(strtolower($group->rsvpNotes), $needle);
@@ -4683,6 +4714,9 @@ final class EventsPage extends AbstractAdminPage
             }
             if ($sort === 'attending') {
                 return $mul * ($a->attendingCount() <=> $b->attendingCount());
+            }
+            if ($sort === 'guest_requests') {
+                return $mul * ($a->allowGuestRequests <=> $b->allowGuestRequests);
             }
             if ($sort === 'rsvp_notes') {
                 return $mul * strcasecmp($a->rsvpNotes, $b->rsvpNotes);
@@ -4815,6 +4849,37 @@ final class EventsPage extends AbstractAdminPage
         }
 
         wp_send_json_success(['order_map' => $orderMap]);
+    }
+
+    /**
+     * Handles wp_ajax_eim_toggle_guest_requests.
+     *
+     * Turns additional guest requests on or off for one invitation.
+     *
+     * @return void
+     */
+    public function handleAjaxToggleGuestRequests(): void
+    {
+        check_ajax_referer('eim_toggle_guest_requests_nonce', 'nonce');
+
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error('Insufficient permissions.', 403);
+        }
+
+        $groupId = (int) ($_POST['group_id'] ?? 0);
+        $allowed = ($_POST['allowed'] ?? '') === '1';
+        $group   = InvitationGroup::find($groupId);
+
+        // A child event's invitation follows its parent's.
+        if ($group === null || $group->inheritedFromGroupId !== null) {
+            wp_send_json_error('Invitation group not found.');
+        }
+
+        if (!InvitationGroup::setAllowGuestRequests($groupId, $allowed)) {
+            wp_send_json_error('Could not save the setting.');
+        }
+
+        wp_send_json_success(['allowed' => $allowed]);
     }
 
     /**
@@ -5026,6 +5091,16 @@ final class EventsPage extends AbstractAdminPage
                         </span>
                     <?php endif; ?>
                 </td>
+                <?php if (!$isChild): ?>
+                <td>
+                    <button type="button"
+                            class="eim-guest-requests-toggle"
+                            role="switch"
+                            aria-checked="<?= $group->allowGuestRequests ? 'true' : 'false'; ?>"
+                            aria-label="<?= esc_attr('Additional guest requests for ' . implode(', ', array_map(static fn(Invitee $m): string => $m->fullName(), $members))); ?>"
+                            data-group-id="<?= esc_attr($group->id); ?>"><?= $group->allowGuestRequests ? 'On' : 'Off'; ?></button>
+                </td>
+                <?php endif; ?>
                 <td>
                     <?php $groupQrCode = $qrByGroup[$group->id] ?? null; ?>
                     <?php if ($groupQrCode): ?>
@@ -5522,6 +5597,9 @@ final class EventsPage extends AbstractAdminPage
         <p class="description">
             Invitees are organised into invitation groups — one email is sent per group.
             <?php if ($maxInvitees !== null): ?>Maximum of <?= esc_html($maxInvitees); ?> individual people.<?php endif; ?>
+            <?php if ($event->parentEventId === null): ?>
+                <br>Switch on <strong>Additional Guest</strong> for the invitations that may ask to bring one more person. Only those see &ldquo;Additional Guest&rdquo; on their dashboard.
+            <?php endif; ?>
         </p>
         <?php if ($atLimit): ?>
             <div class="notice notice-warning inline" style="margin:8px 0;"><p>This event has reached its maximum of <?= esc_html($maxInvitees); ?> invitees.</p></div>
@@ -5583,6 +5661,7 @@ final class EventsPage extends AbstractAdminPage
                 ['value' => 'email',       'label' => 'Email'],
                 ['value' => 'invite_sent', 'label' => 'Invite Sent'],
                 ['value' => 'attending',   'label' => 'Registered'],
+                ...($event->parentEventId === null ? [['value' => 'guest_requests', 'label' => 'Additional Guest (On/Off)']] : []),
             ]
         ); ?>
 
@@ -5606,14 +5685,17 @@ final class EventsPage extends AbstractAdminPage
             <thead>
                 <tr>
                     <?= $this->renderLeadingHeaderCells('event-groups-' . $event->id); ?>
-                    <th style="width:20%;"><?= $this->sortLink('Group Members',   'name',        AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:18%;"><?= $this->sortLink('Group Members',   'name',        AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:10%;"><?= $this->sortLink('Connection Group', 'connection_group', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
-                    <th style="width:14%;"><?= $this->sortLink('Email (Primary)', 'email',       AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
-                    <th style="width:8%;"><?= $this->sortLink('Has Address',      'has_address', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
-                    <th style="width:10%;"><?= $this->sortLink('Invite Sent',     'invite_sent', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:13%;"><?= $this->sortLink('Email (Primary)', 'email',       AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:6%;"><?= $this->sortLink('Has Address',      'has_address', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:8%;"><?= $this->sortLink('Invite Sent',     'invite_sent', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:9%;"><?= $this->sortLink('Registered',       'attending',   AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
-                    <th style="width:10%;">Confirmation Code</th>
-                    <th style="width:8%;">QR Codes</th>
+                    <?php if ($event->parentEventId === null): ?>
+                    <th style="width:8%;" title="Who can ask to bring one more person, from the dashboard"><?= $this->sortLink('Additional Guest', 'guest_requests', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <?php endif; ?>
+                    <th style="width:9%;">Confirmation Code</th>
+                    <th style="width:7%;">QR Codes</th>
                     <th style="width:15%;">Actions</th>
                 </tr>
             </thead>
@@ -5731,8 +5813,8 @@ final class EventsPage extends AbstractAdminPage
             <span style="font-size:14px;font-weight:normal;color:#3c434a;">(<?= esc_html($total); ?> request<?= $total === 1 ? '' : 's'; ?>)</span>
         </h2>
         <p class="description" style="margin-bottom:12px;">
-            Add-on requests submitted by invitees for this event via the front-end RSVP form.
-            Approve to add the person to the connection group and auto-RSVP them, or deny to keep on record.
+            Additional guests asked for by invitees on their dashboard. Approving adds the person to the invitation
+            with the answers sent in the request; denying keeps it on record.
         </p>
 
         <?php $this->renderSearchBar(
@@ -5747,7 +5829,7 @@ final class EventsPage extends AbstractAdminPage
                 ['value' => 'last_name',         'label' => 'Last Name'],
                 ['value' => 'email',             'label' => 'Email'],
                 ['value' => 'phone',             'label' => 'Phone'],
-                ['value' => 'connection_group',  'label' => 'Connection Group'],
+                ['value' => 'connection_group',  'label' => 'Requested By'],
                 ['value' => 'status',            'label' => 'Status'],
             ],
             $field
@@ -5766,7 +5848,7 @@ final class EventsPage extends AbstractAdminPage
                     <th style="width:10%;"><?= $this->sortLink('Last Name', 'last_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:17%;"><?= $this->sortLink('Email', 'email', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:10%;"><?= $this->sortLink('Phone', 'phone', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
-                    <th style="width:18%;"><?= $this->sortLink('Connection Group', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
+                    <th style="width:18%;"><?= $this->sortLink('Requested By', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:8%;">Details</th>
                     <th style="width:10%;"><?= $this->sortLink('Status', 'status', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
                     <th style="width:9%;"><?= $this->sortLink('Requested', 'created_at', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, '', $sortArgs); ?></th>
@@ -5783,7 +5865,7 @@ final class EventsPage extends AbstractAdminPage
             <p style="margin-top:10px;color:#666;font-size:13px;">No add-on requests for this event yet.</p>
         <?php endif; ?>
 
-        <?php $this->renderEventRiarModal(); ?>
+        <?php $this->renderGuestRequestModal(); ?>
         <?php
     }
 
@@ -5805,66 +5887,17 @@ final class EventsPage extends AbstractAdminPage
         }
 
         foreach ($requests as $req) {
-            $cgUrl     = AdminMenu::tabUrl(AdminMenu::TAB_CONNECTION_GROUPS, ['action' => 'edit', 'id' => $req->connectionGroupId]);
             $deleteUrl = wp_nonce_url(
                 AdminMenu::tabUrl(AdminMenu::TAB_REQUESTED_INVITEES, ['action' => 'delete_riar', 'id' => $req->id]),
                 'eim_delete_riar_' . $req->id
             );
-
-            $thumbUrl = $req->imageAttachmentId > 0
-                ? (string) wp_get_attachment_image_url($req->imageAttachmentId, 'thumbnail')
-                : '';
-            $fullUrl = $req->imageAttachmentId > 0
-                ? (string) wp_get_attachment_image_url($req->imageAttachmentId, 'full')
-                : '';
-
-            $inviteeUrl = $req->approvedInviteeId
-                ? AdminMenu::tabUrl(AdminMenu::TAB_INVITEES, ['action' => 'edit', 'id' => $req->approvedInviteeId])
-                : null;
-
-            $requestData = wp_json_encode([
-                'id'                  => $req->id,
-                'firstName'           => $req->firstName,
-                'lastName'            => $req->lastName,
-                'email'               => $req->email,
-                'phone'               => $req->phone,
-                'streetAddress'       => $req->streetAddress,
-                'city'                => $req->city,
-                'state'               => $req->state,
-                'zipCode'             => $req->zipCode,
-                'imageThumbUrl'       => $thumbUrl,
-                'imageFullUrl'        => $fullUrl,
-                'notes'               => $req->notes,
-                'status'              => $req->status,
-                'connectionGroupId'   => $req->connectionGroupId,
-                'connectionGroupName' => $req->connectionGroupName,
-                'connectionGroupUrl'  => $cgUrl,
-                'eventId'             => $req->eventId,
-                'eventName'           => $req->eventName,
-                'eventUrl'            => null,
-                'approvedInviteeId'   => $req->approvedInviteeId,
-                'approvedInviteeUrl'  => $inviteeUrl,
-                'createdAt'           => $req->createdAt,
-            ]);
-
-            [$bg, $color, $label] = match ($req->status) {
-                'approved' => ['#dff0d8', '#3c763d', 'Approved'],
-                'denied'   => ['#f2dede', '#a94442', 'Denied'],
-                default    => ['#fcf8e3', '#8a6d3b', 'Pending'],
-            };
             ?>
-            <tr data-riar-id="<?= esc_attr($req->id); ?>" data-request="<?= esc_attr($requestData); ?>">
-                <td><?= esc_html($req->firstName); ?></td>
-                <td><?= esc_html($req->lastName); ?></td>
-                <td><?= esc_html($req->email); ?></td>
-                <td><?= esc_html($req->phone ?: '—'); ?></td>
-                <td>
-                    <?php if ($req->connectionGroupName): ?>
-                        <a href="<?= esc_url($cgUrl); ?>"><?= esc_html($req->connectionGroupName); ?></a>
-                    <?php else: ?>
-                        <span style="color:#999;">—</span>
-                    <?php endif; ?>
-                </td>
+            <tr data-riar-id="<?= esc_attr($req->id); ?>" data-request="<?= esc_attr($this->guestRequestData($req)); ?>">
+                <td class="eim-riar-first-name"><?= esc_html($req->firstName); ?></td>
+                <td class="eim-riar-last-name"><?= esc_html($req->lastName); ?></td>
+                <td class="eim-riar-email"><?= esc_html($req->email ?: '—'); ?></td>
+                <td class="eim-riar-phone"><?= esc_html($req->phone ?: '—'); ?></td>
+                <td><?= $this->guestRequestOwnerLink($req); ?></td>
                 <td>
                     <button type="button"
                             class="button button-small eim-riar-details-btn"
@@ -5873,9 +5906,7 @@ final class EventsPage extends AbstractAdminPage
                     </button>
                 </td>
                 <td class="eim-riar-status-cell">
-                    <span style="background:<?= esc_attr($bg); ?>;color:<?= esc_attr($color); ?>;padding:2px 8px;border-radius:3px;font-size:12px;white-space:nowrap;">
-                        <?= esc_html($label); ?>
-                    </span>
+                    <?= $this->guestRequestBadge($req); ?>
                 </td>
                 <td>
                     <span style="white-space:nowrap;"><?= esc_html(date('M j, Y', strtotime($req->createdAt))); ?></span>
@@ -5887,106 +5918,6 @@ final class EventsPage extends AbstractAdminPage
             </tr>
             <?php
         }
-    }
-
-    /**
-     * Outputs the shared request details/edit/approve/deny modal markup for the event edit page.
-     *
-     * Uses the same IDs as the global Requested Add-Ons tab so the single RiarModal JS
-     * instance works on both pages without any changes.
-     *
-     * @return void
-     */
-    private function renderEventRiarModal(): void
-    {
-        ?>
-        <div id="eim-riar-modal-overlay" class="eim-modal-overlay" hidden aria-hidden="true">
-            <div id="eim-riar-modal"
-                 class="eim-modal-dialog"
-                 role="dialog"
-                 aria-modal="true"
-                 aria-labelledby="eim-riar-modal-title">
-
-                <div class="eim-modal-header">
-                    <h2 id="eim-riar-modal-title" style="margin:0;">Request Details</h2>
-                    <button type="button"
-                            id="eim-riar-modal-close"
-                            class="eim-modal-close button-link"
-                            aria-label="Close">&#x2715;</button>
-                </div>
-
-                <div class="eim-modal-body">
-                    <div id="eim-riar-modal-image" style="margin-bottom:16px;display:none;">
-                        <img id="eim-riar-modal-img" src="" alt="" style="max-width:80px;max-height:80px;border-radius:4px;object-fit:cover;">
-                    </div>
-
-                    <form id="eim-riar-edit-form" novalidate>
-                        <input type="hidden" id="eim-riar-edit-id" name="id" value="">
-
-                        <div class="eim-modal-field-grid">
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-first-name">First Name <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="text" id="eim-riar-edit-first-name" name="first_name" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-last-name">Last Name <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="text" id="eim-riar-edit-last-name" name="last_name" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-email">Email <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="email" id="eim-riar-edit-email" name="email" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-phone">Phone</label>
-                                <input type="text" id="eim-riar-edit-phone" name="phone" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field eim-modal-field--full">
-                                <label for="eim-riar-edit-street">Street Address</label>
-                                <input type="text" id="eim-riar-edit-street" name="street_address" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-city">City</label>
-                                <input type="text" id="eim-riar-edit-city" name="city" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-state">State</label>
-                                <input type="text" id="eim-riar-edit-state" name="state" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-zip">ZIP Code</label>
-                                <input type="text" id="eim-riar-edit-zip" name="zip_code" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field eim-modal-field--full">
-                                <label for="eim-riar-edit-notes">Notes about this person</label>
-                                <textarea id="eim-riar-edit-notes" name="notes" rows="3" class="large-text"></textarea>
-                            </div>
-                        </div>
-
-                        <div id="eim-riar-cg-info" style="margin-top:12px;padding:10px 12px;background:#f6f7f7;border-radius:4px;font-size:13px;">
-                            <strong>Connection Group:</strong>
-                            <a id="eim-riar-cg-link" href="#"></a>
-                        </div>
-
-                        <div id="eim-riar-approved-info" style="margin-top:10px;display:none;padding:10px 12px;background:#edfaef;border-radius:4px;font-size:13px;">
-                            <strong>Approved &mdash; Invitee created:</strong>
-                            <a id="eim-riar-invitee-link" href="#">View Invitee</a>
-                        </div>
-                    </form>
-                </div>
-
-                <div class="eim-modal-footer">
-                    <div class="eim-modal-footer-left">
-                        <button type="button" id="eim-riar-save-btn" class="button button-secondary">Save Changes</button>
-                        <span id="eim-riar-save-notice" style="margin-left:8px;font-size:13px;display:none;"></span>
-                    </div>
-                    <div class="eim-modal-footer-right">
-                        <button type="button" id="eim-riar-deny-btn" class="button" style="margin-right:6px;">Deny</button>
-                        <button type="button" id="eim-riar-approve-btn" class="button button-primary">Approve</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <?php
     }
 
     /**

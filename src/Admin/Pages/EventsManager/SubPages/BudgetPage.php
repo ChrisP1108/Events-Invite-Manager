@@ -16,6 +16,7 @@ use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\FileAttachment;
 use EventsInviteManager\Models\MenuItem;
 use EventsInviteManager\Models\Vendor;
+use EventsInviteManager\Services\CsvWriter;
 
 /**
  * Budget planning admin page.
@@ -463,37 +464,37 @@ final class BudgetPage extends AbstractAdminPage
         $out = fopen('php://output', 'w');
 
         // ── Plan Details ───────────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'BUDGET PLAN']);
-        fputcsv($out, ['Plan Name',      $plan->name]);
-        fputcsv($out, ['Description',    $plan->description]);
-        fputcsv($out, ['Currency',       $plan->currency]);
-        fputcsv($out, ['Target Amount',  $plan->targetAmountCents > 0 ? $plan->formattedTarget() : '']);
-        fputcsv($out, ['Estimated Total', $plan->formattedEstimated()]);
-        fputcsv($out, ['Paid',           $plan->formattedPaid()]);
-        fputcsv($out, ['Remaining',      $plan->formattedRemaining()]);
-        fputcsv($out, ['Linked Events',  implode(', ', array_map(static fn(Event $e) => $e->name, $events))]);
-        fputcsv($out, []);
+        CsvWriter::row($out, ['SECTION', 'BUDGET PLAN']);
+        CsvWriter::row($out, ['Plan Name',      $plan->name]);
+        CsvWriter::row($out, ['Description',    $plan->description]);
+        CsvWriter::row($out, ['Currency',       $plan->currency]);
+        CsvWriter::row($out, ['Target Amount',  $plan->targetAmountCents > 0 ? $plan->formattedTarget() : '']);
+        CsvWriter::row($out, ['Estimated Total', $plan->formattedEstimated()]);
+        CsvWriter::row($out, ['Paid',           $plan->formattedPaid()]);
+        CsvWriter::row($out, ['Remaining',      $plan->formattedRemaining()]);
+        CsvWriter::row($out, ['Linked Events',  implode(', ', array_map(static fn(Event $e) => $e->name, $events))]);
+        CsvWriter::row($out, []);
 
         // ── Vendors ────────────────────────────────────────────────────────────
         if (!empty($vendorMap)) {
-            fputcsv($out, ['SECTION', 'VENDORS']);
-            fputcsv($out, ['Vendor ID', 'Company Name', 'Contact Name', 'Email', 'Phone', 'Website URL']);
+            CsvWriter::row($out, ['SECTION', 'VENDORS']);
+            CsvWriter::row($out, ['Vendor ID', 'Company Name', 'Contact Name', 'Email', 'Phone', 'Website URL']);
             foreach ($vendorMap as $vid => $vendor) {
-                fputcsv($out, [$vid, $vendor->companyName, $vendor->contactName, $vendor->email, $vendor->phone, $vendor->websiteUrl]);
+                CsvWriter::row($out, [$vid, $vendor->companyName, $vendor->contactName, $vendor->email, $vendor->phone, $vendor->websiteUrl]);
             }
-            fputcsv($out, []);
+            CsvWriter::row($out, []);
         }
 
         // ── Line Items ─────────────────────────────────────────────────────────
-        fputcsv($out, ['SECTION', 'LINE ITEMS']);
-        fputcsv($out, [
+        CsvWriter::row($out, ['SECTION', 'LINE ITEMS']);
+        CsvWriter::row($out, [
             'Label', 'Vendor ID', 'Vendor Name', 'Quantity', 'Quantity Mode',
             'Unit Cost', 'Total Override', 'Estimated Cost',
             'Paid Amount', 'Remaining', 'Payment Deadline', 'Notes', 'Files',
         ]);
         foreach ($items as $item) {
             $v = $item->vendorId ? ($vendorMap[$item->vendorId] ?? null) : null;
-            fputcsv($out, [
+            CsvWriter::row($out, [
                 $item->label,
                 $item->vendorId ?? '',
                 $v?->companyName ?? '',

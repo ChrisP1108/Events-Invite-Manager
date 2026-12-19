@@ -86,6 +86,31 @@ final class CalendarLinksShortcode
         return $this->renderHtml($linkSets, $types, $styled, $beforeText, $afterText, $noPretext, $classes);
     }
 
+    /**
+     * The event's calendar links as plain URLs, built exactly like the
+     * shortcode's "event" mode, for callers that render their own markup
+     * (e.g. a theme listing links under every event on an invitation).
+     *
+     * Returns null when the event has no parseable start datetime.
+     *
+     * @return array{google:string, ical:string, ical_filename:string, outlook:string}|null
+     */
+    public function eventLinkUrls(Event $event): ?array
+    {
+        $link = $this->buildEventLink($event);
+
+        if ($link === null) {
+            return null;
+        }
+
+        return [
+            'google'        => $link->google(),
+            'ical'          => $link->ics(),
+            'ical_filename' => $this->icsFilename($link),
+            'outlook'       => $link->webOutlook(),
+        ];
+    }
+
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------

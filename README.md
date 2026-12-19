@@ -102,7 +102,15 @@ Budget items and event notes have a **Files** field on their add/edit forms. **A
 - Models: `FileAttachment` (`sync()`, `idsFor()`, `describe()`); form field and row links: `AbstractAdminPage::filesFieldMarkup()` / `fileLinksMarkup()`; script: `assets/js/admin-file-attachments.js`.
 
 ### Requested Invitee Add-Ons
-Invitees can request additional guests be added to their invitation group via the `POST /request-guest` REST endpoint. Each request stores the proposed guest's contact details and is queued for admin review in the **Requested Invitees** admin tab. Admins can **approve** (creating the invitee, adding them to the connection group and invitation group, and auto-RSVPing them as attending) or **deny** the request. The full approve workflow runs inside a database transaction.
+An invitation that has been given the option can ask for one more guest through `/request-guest`, with that guest's RSVP answers (events, arrival, dietary needs, meals, stay). Only the name is required; an email, phone number, photo and postal address can be added. Requests wait for review in the **Requested Add-Ons** admin tab, which shows how many are waiting.
+
+- **View** opens the request with the answers, the photo (it links to the full size) and the note to the hosts. The name, email, phone and address can be corrected before deciding; an email is optional.
+- **Approve** creates the invitee, adds them to the connection group (when the invitation has one), the parent event's invitation group and every child event's, and saves their answers as their RSVP, all in one transaction. The contact details and photo go onto the invitee's profile; when the email matches an existing invitee, that profile only gains what it was missing. The invitation stays complete, so nobody is sent back to the RSVP form. An approval is refused, with the reason, when the event is full, the email belongs to another invitee, the person is already invited, or an answer no longer fits (for example a hotel that has been taken off the list).
+- **Deny** keeps the request with that status. A guest can cancel their own request while it's waiting. Only waiting requests can be approved, denied or cancelled.
+- **Who can ask:** the **Additional Guest** column in the parent event's Invited Invitees list has an On/Off switch per invitation (`allow_guest_requests`). It's off by default; schema v53 also switched off the invitations that v52 had on. The column can be sorted and searched ("on", "off"). Only invitations with it on see the section on their dashboard. After switching it off, an invitation that already has a request still sees what became of it.
+- **Photos** are never kept as they arrived: `GuestRequestPhoto` redraws the picture as a new JPEG (at most 1,200 px, no hidden data such as the place it was taken) and stores it as a *private* Media Library item with a random file name. It's deleted when the guest cancels or the request is deleted, unless an invitee has it by then. Needs PHP's GD extension; without it the form doesn't offer a photo.
+- **Email notice:** a message goes to the addresses set on the Requested Add-Ons tab (option `eim_guest_request_notice_email`, comma-separated; the site's admin email when blank) for each new request.
+- Classes: `Api\GuestRequestController`, `Models\RequestedInviteeAddOn`, `Services\GuestRequestAnswers` (validates, stores and applies the answers through `RsvpBundleWriter`, the combined RSVP's own rules), `Services\GuestRequestPhoto`, `Services\GuestRequestNotice`, `Admin\RendersGuestRequests` (shared popup).
 
 ### Invitees
 Add and manage invitees globally, each with a first name and last name (required), and optional email address, phone number, and postal address. The Invitees admin table supports AJAX live search with a **column-filter dropdown** (First Name, Last Name, Email, Phone, Invited Events, Connection Groups), sortable columns, event tags, connection group tags, and a **Categories column** showing assigned category chips. A **Has Address** column shows `True`/`False` based on whether street address, city, state, and zip code are all filled in — click-sortable like every other column.
@@ -160,7 +168,7 @@ Both events and budget plans can be exported directly from the admin in two form
 
 **Event export** includes:
 - **Event details** — name, description, start/end date & time, timezone, optional Save the Date calendar span, RSVP start/deadline, max invitees, venue name and address
-- **Invited invitees** — one row per group member with group ID, QR confirmation code, QR image URL, is-primary flag, full contact details (name, email, phone, address), RSVP status, registration timestamp, food and beverage selections, dietary notes, and lodging selection
+- **Invited invitees** — one row per group member with group ID, QR confirmation code, QR image URL, is-primary flag, full contact details (name, email, phone, address), RSVP status, registration timestamp, food and beverage selections, dietary notes, lodging selection, and the invitation's RSVP note (on every row of the invitation, in child events too)
 - **Messages** — every invitee message and admin reply for the event, with group ID, confirmation code, direction (invitee/admin), message text, read status, and timestamp
 - **Registry: claimed items** — gift name, description, price, the purchasing group's ID and confirmation code, and purchase timestamp
 - **Registry: available items** — all unclaimed gifts with name, description, price, and website URL
@@ -240,7 +248,9 @@ JSON endpoints powering the front-end RSVP experience, invitee dashboard, regist
 | `GET`  | `/wp-json/eim/v1/newsletters`       | Returns published newsletters for all events the group is registered for; supports single-newsletter detail view |
 | `GET`  | `/wp-json/eim/v1/registry`          | Returns registry gifts for all complete, upcoming events accessible from the QR code |
 | `POST` | `/wp-json/eim/v1/registry/purchase` | Marks or unmarks a registry gift as purchased by the invitation group |
-| `POST` | `/wp-json/eim/v1/request-guest`     | Submits a pending request to add an additional guest to the invitation group |
+| `GET`  | `/wp-json/eim/v1/request-guest`     | The invitation's additional guest requests, whether another can be sent, and the form for it |
+| `POST` | `/wp-json/eim/v1/request-guest`     | Requests an additional guest, with their RSVP answers, for an admin to approve |
+| `POST` | `/wp-json/eim/v1/request-guest/cancel` | Cancels a request that is still waiting |
 | `GET`  | `/wp-json/eim/v1/messages`          | Returns the invitation's conversation thread (`event_id` optional) |
 | `POST` | `/wp-json/eim/v1/messages`          | Sends a new message from the invitee to the hosts (`event_id` optional) |
 | `GET`  | `/wp-json/eim/v1/rsvp-bundle`       | The whole invitation (parent + children): people, per-event answers, options, arrivals, access, revision |
@@ -448,7 +458,7 @@ Pass an optional `event_id` to submit the RSVP for a linked **child** event inst
 |-------|------|-------------|
 | `confirmation_code` | string | 16-character code |
 | `event_id` | integer | Optional — targets a linked child event of the code's own event; omitted defaults to the code's own event |
-| `members` | array | Per-member objects: `invitee_id`, `rsvp_status`, `food_option_id`, `beverage_option_id`, `dietary_notes`, `lodging_id`, `lodging_is_other`, `lodging_undisclosed` |
+| `members` | array | Per-member objects: `invitee_id`, `rsvp_status`, `food_option_id`, `beverage_option_id`, `dietary_notes`, `is_vegetarian`, `is_gluten_free`, `lodging_id`, `lodging_is_other`, `lodging_undisclosed` |
 | `rsvp_notes` | string | Shared group notes |
 | `lodging_id` | integer | Group-level lodging assignment |
 | `lodging_is_other` | boolean | Group chose "Other" for lodging |
@@ -476,11 +486,19 @@ Marks or unmarks a gift as purchased for a specific event. A group can only unma
 
 `/dashboard`, `/newsletters` and `/registry` (including purchase) require the whole invitation — parent and children — to be complete; a 403 includes `next_action` and a `bundle` summary. `dietary_notes` sent to `POST /register` is limited to 500 characters (the column size).
 
-### `POST /wp-json/eim/v1/request-guest`
+### `GET` and `POST /wp-json/eim/v1/request-guest`, `POST /wp-json/eim/v1/request-guest/cancel`
 
-Submits a request for an additional guest to be added to the invitation group. The request is stored for admin review and approval.
+Every reply, including refusals, carries the current state:
 
-**Fields:** `confirmation_code`, `first_name`, `last_name`, `email` (required), `phone`, `street_address`, `city`, `state`, `zip_code`, `notes`.
+- `enabled`: the invitation's switch. `can_request` and `blocked_reason`: `disabled`, `not_open`, `closed`, `pending` (one request at a time), `incomplete` (someone on the invitation hasn't answered), or null.
+- `requests`: `request_id`, `full_name`, `status` (`pending`, `approved`, `denied`), `events` (names they'd attend) and `can_cancel`. Cancelled requests, and approved guests since taken off the invitation, aren't listed.
+- `form`: a `/rsvp-bundle` body for the new guest alone, with a placeholder `invitee_id`; null when no request can be sent. `photos`: whether a photo can be sent. `rsvp_deadline`, `limits` (longest value of each field).
+
+**Fields (request):** `confirmation_code`, `first_name`, `last_name`, and `events`, `arrivals`, `stays` as in `POST /rsvp-bundle`, using the form's `invitee_id`. Every event needs an answer and at least one must be `attending`. Optional: `email`, `notes`, `phone` (at least 7 digits, 40 characters), `street_address` (255), `city` (100), `state` (50), `zip_code` (20) and `photo`, a JPEG, PNG or WebP as a `data:image/…;base64,…` URL (3 MB, 16 megapixels).
+
+**Fields (cancel):** `confirmation_code`, `request_id`.
+
+Answers 201 with `request_id`; 409 when a request is already waiting (or can no longer be cancelled); 422 for the other reasons and for validation, with keys such as `guest.first_name`, `guest.phone`, `guest.photo`, `events.4` and `arrivals.2147483647`. Writes are limited to 20 per hour per code.
 
 ### `GET /wp-json/eim/v1/messages`
 
@@ -504,7 +522,7 @@ See **Combined RSVP** above. POST body:
   "expected_revision": "…",
   "events": [{
     "event_id": 4,
-    "members": [{ "invitee_id": 17, "rsvp_status": "attending", "food_option_id": 5, "beverage_option_id": 9, "dietary_notes": "…" }],
+    "members": [{ "invitee_id": 17, "rsvp_status": "attending", "food_option_id": 5, "beverage_option_id": 9, "dietary_notes": "…", "is_vegetarian": true, "is_gluten_free": false }],
     "lodging_id": 3, "lodging_booked": true, "lodging_notes": ""
   }],
   "arrivals": [{ "invitee_id": 17, "status": "datetime", "date": "2027-06-11", "time": "15:30" }],
@@ -513,7 +531,11 @@ See **Combined RSVP** above. POST body:
 }
 ```
 
-Required for every guest attending something after the save (unless already stored): an arrival (`unknown`, `date` or `datetime` — `unanswered` is refused), a stay when lodging is offered, and `dietary_notes` for anyone newly attending an event (an empty string means no dietary restrictions). The per-event `lodging_*` fields are still accepted.
+Required for every guest attending something after the save (unless already stored): an arrival (`unknown`, `date` or `datetime` — `unanswered` is refused) and a stay when lodging is offered. `dietary_notes`, `is_vegetarian` and `is_gluten_free` are optional: blank means none, and one that isn't sent keeps its stored value. The per-event `lodging_*` fields are still accepted.
+
+Text guests type (dietary notes, stay and lodging details, the RSVP note, messages) is plain text, stored as typed, including `<`, by `Services\GuestText::clean()`: only line breaks, control characters and the ends are tidied. Escape it wherever it's shown. The theme's `RsvpMapper.storedText()` mirrors that method to confirm saves.
+
+An event everyone declined still reports `requires_food`, `requires_beverage` and `requires_lodging`, and the invitation's `stay` options are still returned, so a guest can attend other events or change their mind. Declined events never count as missing answers.
 
 Arrival `status` is `unanswered` (clears it), `unknown`, `date` or `datetime`. Validation errors come back as 422 with dotted keys such as `events.4.members.17.food_option_id`, `events.4.lodging` and `arrivals.17.arrival_date`.
 
@@ -542,7 +564,7 @@ Authorisation and publication checks apply either way.
 | `{prefix}eim_invitee_connection_groups` | Reusable global relationship groups (couples, families, households, custom) |
 | `{prefix}eim_invitee_connection_group_members` | Pivot table linking global invitees to reusable connection groups; includes a `sort_order` column controlling display order, drag-and-drop reorderable on the group's edit screen |
 | `{prefix}eim_event_invitation_groups` | Event-specific invitation groups; each group has one primary invitee and one email/QR code. An optional `inherited_from_group_id` FK marks a group as materialized from a parent event's group for a linked child event |
-| `{prefix}eim_event_invitation_group_members` | Per-person RSVP status, registration timestamp, food/beverage/lodging selections, dietary notes, seat assignment, and a `sort_order` column controlling display order (defaults from the connection group's order, independently adjustable per event) |
+| `{prefix}eim_event_invitation_group_members` | Per-person RSVP status, registration timestamp, food/beverage/lodging selections, dietary restrictions (`is_vegetarian`, `is_gluten_free`) and notes, seat assignment, and a `sort_order` column controlling display order (defaults from the connection group's order, independently adjustable per event) |
 | `{prefix}eim_menu_items` | Global food and beverage menu item library — label, description, price, vendor FK |
 | `{prefix}eim_event_menu_items` | Pivot table linking events to their assigned menu items from the global library |
 | `{prefix}eim_vendors` | Global vendor library — company name, contact details, and free-text notes |

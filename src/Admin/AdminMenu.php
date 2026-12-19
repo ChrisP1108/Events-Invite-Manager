@@ -250,6 +250,7 @@ final class AdminMenu
 
         // Group member order (Invited Invitees dropdown + Connection Groups drag-and-drop).
         add_action('wp_ajax_eim_save_member_order', [$this->eventsPage, 'handleAjaxSaveMemberOrder']);
+        add_action('wp_ajax_eim_toggle_guest_requests', [$this->eventsPage, 'handleAjaxToggleGuestRequests']);
         add_action('wp_ajax_eim_sort_cg_members',   [$this->connectionGroupsPage, 'handleAjaxSaveMemberOrder']);
 
         // Invite email: test send and send-all.
@@ -483,6 +484,7 @@ final class AdminMenu
                     'lodgingNotesNonce'   => wp_create_nonce('eim_save_lodging_notes_nonce'),
                     'seatNonce'           => wp_create_nonce('eim_save_seat_assignment_nonce'),
                     'memberOrderNonce'    => wp_create_nonce('eim_save_member_order_nonce'),
+                    'guestRequestsNonce'  => wp_create_nonce('eim_toggle_guest_requests_nonce'),
                     'inviteTestNonce'     => wp_create_nonce('eim_send_invite_test_nonce'),
                     'inviteAllNonce'      => wp_create_nonce('eim_send_all_invites_nonce'),
                     'getMessagesNonce'    => wp_create_nonce('eim_get_group_messages_nonce'),

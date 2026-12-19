@@ -113,16 +113,18 @@ final class RsvpFlowResolver
         }
 
         if (empty($attendingMembers)) {
-            // Every member declined.
+            // Every member declined. The event still reports what it asks for:
+            // the combined RSVP needs it when someone attends another event
+            // (the stay question) or changes their mind.
             return new RsvpFlowResult(
                 success:            true,
                 nextAction:         RsvpFlowResult::ACTION_DECLINED,
                 event:              $event,
                 group:              $group,
                 members:            $members,
-                requiresLodging:    false,
-                requiresFood:       false,
-                requiresBeverage:   false,
+                requiresLodging:    $requiresLodging,
+                requiresFood:       $requiresFood,
+                requiresBeverage:   $requiresBeverage,
                 dashboardUrl:       $event->dashboardUrl($code),
                 message:            null,
                 rsvpStartPending:   $rsvpStartPending,
@@ -317,7 +319,7 @@ final class RsvpFlowResolver
      *     group: array{id:int,event_id:int,primary_invitee_id:int,rsvp_notes:string,lodging_booked:bool}|null,
      *     connection_group: array{id:int,name:string}|null,
      *     primary_member_id: int|null,
-     *     members: array<int,array{id:int,first_name:string,last_name:string,email:string,rsvp_status:string,is_registered:bool,food_option_id:int|null,beverage_option_id:int|null,dietary_notes:string,lodging_id:int|null,is_primary:bool,sort_order:int}>
+     *     members: array<int,array{id:int,first_name:string,last_name:string,email:string,rsvp_status:string,is_registered:bool,food_option_id:int|null,beverage_option_id:int|null,dietary_notes:string,is_vegetarian:bool,is_gluten_free:bool,lodging_id:int|null,is_primary:bool,sort_order:int}>
      * }|false
      */
     public function resolveConfirmationCodeToArray(string $confirmationCode): array|false
@@ -384,6 +386,8 @@ final class RsvpFlowResolver
                 'food_option_id'     => $member->foodOptionId,
                 'beverage_option_id' => $member->beverageOptionId,
                 'dietary_notes'      => $member->dietaryNotes,
+                'is_vegetarian'      => $member->isVegetarian,
+                'is_gluten_free'     => $member->isGlutenFree,
                 'lodging_id'         => $member->lodgingId,
                 'is_primary'         => $flowResult->group !== null && $member->id === $flowResult->group->primaryInviteeId,
                 'sort_order'         => $member->sortOrder,

@@ -18,7 +18,7 @@ final class DatabaseManager
     /**
      * The current database schema version.
      */
-    private const SCHEMA_VERSION = '50';
+    private const SCHEMA_VERSION = '53';
 
     /**
      * The database table names.
@@ -66,6 +66,7 @@ final class DatabaseManager
         if (get_option('eim_db_version') === self::SCHEMA_VERSION) {
             return;
         }
+        self::maybeTurnOffGuestRequests(); // before createTables(), which replaces the old default it looks for
         self::createTables();
         self::maybeMigrateBudgetLineItems();
         self::maybeBackfillMessageInvitationGroups();
@@ -249,6 +250,7 @@ final class DatabaseManager
                 lodging_booked_at     DATETIME            NULL DEFAULT NULL,
                 lodging_notes         TEXT,
                 inherited_from_group_id BIGINT(20) UNSIGNED NULL DEFAULT NULL,
+                allow_guest_requests  TINYINT(1)          NOT NULL DEFAULT 0,
                 created_at            DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at            DATETIME            NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (id),
@@ -267,6 +269,8 @@ final class DatabaseManager
                 food_option_id        BIGINT(20) UNSIGNED NULL DEFAULT NULL,
                 beverage_option_id    BIGINT(20) UNSIGNED NULL DEFAULT NULL,
                 dietary_notes         VARCHAR(500)        NOT NULL DEFAULT '',
+                is_vegetarian         TINYINT(1)          NOT NULL DEFAULT 0,
+                is_gluten_free        TINYINT(1)          NOT NULL DEFAULT 0,
                 food_confirmed_at     DATETIME            NULL DEFAULT NULL,
                 beverage_confirmed_at DATETIME            NULL DEFAULT NULL,
                 lodging_id            BIGINT(20) UNSIGNED NULL DEFAULT NULL,
@@ -517,6 +521,7 @@ final class DatabaseManager
                 zip_code             VARCHAR(20)         NOT NULL DEFAULT '',
                 image_attachment_id  BIGINT(20) UNSIGNED NOT NULL DEFAULT 0,
                 notes                TEXT,
+                answers              LONGTEXT            NULL DEFAULT NULL,
                 status               VARCHAR(10)         NOT NULL DEFAULT 'pending',
                 approved_invitee_id  BIGINT(20) UNSIGNED NULL DEFAULT NULL,
                 reviewed_at          DATETIME            NULL DEFAULT NULL,
@@ -764,6 +769,35 @@ final class DatabaseManager
 
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta(self::rsvpArrivalsTableSql());
+    }
+
+    /**
+     * Additional guest requests became opt-in with schema v53. In v52 every
+     * invitation could send them, so all are switched off once, and the
+     * admin chooses who can. The column's old default marks a v52 table.
+     *
+     * @return void
+     */
+    private static function maybeTurnOffGuestRequests(): void
+    {
+        global $wpdb;
+
+        $table = self::invitationGroupsTable();
+
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) !== $table) {
+            return;
+        }
+
+        $column = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM {$table} LIKE %s", 'allow_guest_requests')); // phpcs:ignore
+
+        if ($column === null || (string) $column->Default !== '1') {
+            return;
+        }
+
+        // Rows first: if this stops halfway, the old default is still there and it runs again.
+        if ($wpdb->query("UPDATE {$table} SET allow_guest_requests = 0, updated_at = updated_at") !== false) { // phpcs:ignore
+            $wpdb->query("ALTER TABLE {$table} ALTER COLUMN allow_guest_requests SET DEFAULT 0"); // phpcs:ignore
+        }
     }
 
     /**

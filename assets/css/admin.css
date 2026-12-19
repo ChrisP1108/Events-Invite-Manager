@@ -1167,6 +1167,48 @@ img {
     }
 }
 
+/* Additional Guest column: an On/Off switch per invitation */
+.eim-guest-requests-toggle {
+    align-items: center;
+    background: none;
+    border: 0;
+    color: #50575e;
+    cursor: pointer;
+    display: inline-flex;
+    font: inherit;
+    gap: 6px;
+    padding: 2px 0;
+}
+
+.eim-guest-requests-toggle::before {
+    background: radial-gradient(circle at 8px 50%, #fff 5px, transparent 5.5px) #8c8f94;
+    border-radius: 8px;
+    content: '';
+    flex: none;
+    height: 16px;
+    width: 30px;
+}
+
+.eim-guest-requests-toggle[aria-checked="true"] {
+    color: #007017;
+    font-weight: 600;
+}
+
+.eim-guest-requests-toggle[aria-checked="true"]::before {
+    background: radial-gradient(circle at 22px 50%, #fff 5px, transparent 5.5px) #00a32a;
+}
+
+.eim-guest-requests-toggle:focus-visible {
+    border-radius: 2px;
+    outline: 2px solid #2271b1;
+    outline-offset: 2px;
+}
+
+.eim-guest-requests-toggle:disabled {
+    cursor: wait;
+    opacity: 0.6;
+}
+
 /* Group actions column */
 .eim-group-actions {
     white-space: nowrap;
@@ -1502,6 +1544,19 @@ img {
 
 .eim-status-badge {
     display: inline-block;
+}
+
+.eim-riar-answers-table th,
+.eim-riar-answers-table td {
+    overflow-wrap: anywhere;
+    padding: 6px 10px;
+    vertical-align: top;
+    white-space: pre-line;
+}
+
+.eim-riar-answers-table th {
+    font-weight: 600;
+    width: 38%;
 }
 
 

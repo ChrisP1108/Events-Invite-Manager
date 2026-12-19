@@ -35,7 +35,10 @@ final class RsvpArrival
     public const STATUS_DATETIME   = 'datetime';
 
     /** How many days before the family's first event an arrival may be. */
-    public const EARLIEST_DAYS_BEFORE = 30;
+    public const EARLIEST_DAYS_BEFORE = 6;
+
+    /** How many days after the family's last event an arrival may be. */
+    public const LATEST_DAYS_AFTER = 6;
 
     public function __construct(
         public readonly int     $id,

@@ -19,6 +19,7 @@ use EventsInviteManager\Models\QrCode;
 use EventsInviteManager\Models\RsvpArrival;
 use EventsInviteManager\Services\RsvpBundle;
 use EventsInviteManager\Services\RsvpBundleResolver;
+use EventsInviteManager\Services\RsvpBundleWriter;
 use EventsInviteManager\Services\RsvpFlowResolver;
 use EventsInviteManager\Services\RsvpFlowResult;
 use WP_REST_Response;
@@ -45,6 +46,12 @@ abstract class AbstractApiController
             'message' => 'Please correct the highlighted fields.',
             'errors'  => $errors,
         ], 422);
+    }
+
+    /** The answer for a confirmation code that doesn't resolve. */
+    protected function unknownCodeResponse(): WP_REST_Response
+    {
+        return new WP_REST_Response(['success' => false, 'message' => 'Invalid or unrecognised confirmation code.'], 404);
     }
 
     /**
@@ -78,7 +85,7 @@ abstract class AbstractApiController
 
     protected function toBool(mixed $value): bool
     {
-        return filter_var($value, FILTER_VALIDATE_BOOLEAN);
+        return RsvpBundleWriter::toBool($value);
     }
 
     /**
@@ -202,6 +209,8 @@ abstract class AbstractApiController
                 'beverage'              => $isAttending ? $this->menuSelectionPayload($member->beverageOptionId, $beverageById) : null,
                 'beverage_confirmed_at' => $member->beverageConfirmedAt,
                 'dietary_notes'         => $isAttending ? $member->dietaryNotes : '',
+                'is_vegetarian'         => $isAttending && $member->isVegetarian,
+                'is_gluten_free'        => $isAttending && $member->isGlutenFree,
                 'lodging'               => $isAttending ? $this->lodgingSelectionPayload($member, $lodgingById) : null,
                 'lodging_confirmed_at'  => $member->lodgingConfirmedAt,
                 'arrival'               => RsvpArrival::payload($arrivals[$member->id] ?? null, $timezone),
@@ -707,56 +716,7 @@ abstract class AbstractApiController
      */
     protected function parseLodgingSelection(array $source, array $validLodgingIds): array
     {
-        $provided = array_key_exists('lodging_id', $source)
-            || array_key_exists('lodging_is_other', $source)
-            || array_key_exists('lodging_undisclosed', $source);
-
-        if (!$provided) {
-            return ['provided' => false, 'extras' => [], 'errors' => []];
-        }
-
-        $lodgingIsOther     = $this->toBool($source['lodging_is_other'] ?? false);
-        $lodgingUndisclosed = $this->toBool($source['lodging_undisclosed'] ?? false);
-        $lodgingId          = array_key_exists('lodging_id', $source) ? (int) $source['lodging_id'] : 0;
-        $errors             = [];
-
-        if ($lodgingIsOther && $lodgingUndisclosed) {
-            $errors['lodging'] = 'Choose either Other or Prefer not to disclose, not both.';
-        }
-
-        if (empty($errors)) {
-            if ($lodgingIsOther || $lodgingUndisclosed) {
-                return [
-                    'provided' => true,
-                    'extras'   => [
-                        'lodging_id'           => null,
-                        'lodging_is_other'     => $lodgingIsOther,
-                        'lodging_undisclosed'  => $lodgingUndisclosed,
-                        'lodging_confirmed_at' => current_time('mysql'),
-                    ],
-                    'errors' => [],
-                ];
-            }
-
-            if ($lodgingId > 0 && in_array($lodgingId, $validLodgingIds, true)) {
-                return [
-                    'provided' => true,
-                    'extras'   => [
-                        'lodging_id'           => $lodgingId,
-                        'lodging_is_other'     => false,
-                        'lodging_undisclosed'  => false,
-                        'lodging_confirmed_at' => current_time('mysql'),
-                    ],
-                    'errors' => [],
-                ];
-            }
-
-            $errors['lodging'] = $lodgingId > 0
-                ? 'Choose a valid lodging option for this event.'
-                : 'Choose a lodging option, Other, or Prefer not to disclose.';
-        }
-
-        return ['provided' => true, 'extras' => [], 'errors' => $errors];
+        return RsvpBundleWriter::parseLodgingSelection($source, $validLodgingIds);
     }
 
     /**
@@ -786,16 +746,6 @@ abstract class AbstractApiController
     /** @return array<string,mixed> */
     protected function clearedSelectionExtras(): array
     {
-        return [
-            'food_option_id'        => null,
-            'beverage_option_id'    => null,
-            'dietary_notes'         => '',
-            'food_confirmed_at'     => null,
-            'beverage_confirmed_at' => null,
-            'lodging_id'            => null,
-            'lodging_is_other'      => false,
-            'lodging_undisclosed'   => false,
-            'lodging_confirmed_at'  => null,
-        ];
+        return RsvpBundleWriter::clearedSelectionExtras();
     }
 }

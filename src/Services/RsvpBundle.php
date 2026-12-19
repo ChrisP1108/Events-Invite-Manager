@@ -309,8 +309,8 @@ final class RsvpBundle
     /**
      * Allowed arrival dates (local to the family's time zone): from
      * RsvpArrival::EARLIEST_DAYS_BEFORE days before the first event starts to
-     * the day the last event starts or ends. Without dated events, a wide
-     * sanity range.
+     * RsvpArrival::LATEST_DAYS_AFTER days after the last event starts or ends.
+     * Without dated events, a wide sanity range.
      *
      * @return array{min_date: string, max_date: string, timezone: string}
      */
@@ -344,8 +344,9 @@ final class RsvpBundle
         }
 
         $min = (new \DateTimeImmutable($first, $zone))->modify('-' . RsvpArrival::EARLIEST_DAYS_BEFORE . ' days')->format('Y-m-d');
+        $max = (new \DateTimeImmutable($last, $zone))->modify('+' . RsvpArrival::LATEST_DAYS_AFTER . ' days')->format('Y-m-d');
 
-        return ['min_date' => $min, 'max_date' => $last, 'timezone' => $timezone];
+        return ['min_date' => $min, 'max_date' => $max, 'timezone' => $timezone];
     }
 
     /**
@@ -379,6 +380,8 @@ final class RsvpBundle
                     $m->foodOptionId,
                     $m->beverageOptionId,
                     $m->dietaryNotes,
+                    $m->isVegetarian,
+                    $m->isGlutenFree,
                     $m->foodConfirmedAt !== null,
                     $m->beverageConfirmedAt !== null,
                     $m->lodgingId,

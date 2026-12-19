@@ -59,6 +59,7 @@
         #order;
         /** @type {number} */
         #page = 1;
+        #requests = 0; // searches started; only the latest one's reply is shown
         /** @type {number} */
         #perPage = 10;
 
@@ -101,6 +102,7 @@
         }
 
         async #refresh() {
+            const request = ++this.#requests;
             this.#setLoading(true);
             try {
                 const url = ajaxUrl('eim_search_requested_invitees', {
@@ -114,7 +116,7 @@
                 });
                 const response = await fetch(url, { credentials: 'same-origin' });
                 const { success, data } = await response.json();
-                if (!success) return;
+                if (!success || request !== this.#requests) return; // a newer search is on its way
                 this.#tbody.innerHTML = data.html || '';
                 this.#updateCount(Number(data.count || 0));
                 this.#updateSortLinks();
@@ -122,7 +124,7 @@
             } catch (err) {
                 console.error('[EIM] Requested invitees search failed:', err);
             } finally {
-                this.#setLoading(false);
+                if (request === this.#requests) this.#setLoading(false);
             }
         }
 
@@ -183,6 +185,7 @@
         #order;
         /** @type {number} */
         #page = 1;
+        #requests = 0; // searches started; only the latest one's reply is shown
         /** @type {number} */
         #perPage = 10;
 
@@ -225,6 +228,7 @@
         }
 
         async #refresh() {
+            const request = ++this.#requests;
             this.#setLoading(true);
             try {
                 const url = ajaxUrl('eim_search_event_requested_invitees', {
@@ -239,7 +243,7 @@
                 });
                 const response = await fetch(url, { credentials: 'same-origin' });
                 const { success, data } = await response.json();
-                if (!success) return;
+                if (!success || request !== this.#requests) return; // a newer search is on its way
                 this.#tbody.innerHTML = data.html || '';
                 this.#updateCount(Number(data.count || 0));
                 this.#updateSortLinks();
@@ -247,7 +251,7 @@
             } catch (err) {
                 console.error('[EIM] Event requested invitees search failed:', err);
             } finally {
-                this.#setLoading(false);
+                if (request === this.#requests) this.#setLoading(false);
             }
         }
 
@@ -304,14 +308,20 @@
         #saveNotice;
         /** @type {HTMLElement|null} */
         #approvedInfo;
+        /** @type {HTMLAnchorElement|null} */
+        #ownerLink;
         /** @type {HTMLElement|null} */
-        #cgLink;
+        #answers;
+        /** @type {HTMLTableSectionElement|null} */
+        #answersBody;
         /** @type {HTMLElement|null} */
         #inviteeLink;
         /** @type {HTMLElement|null} */
         #imageWrap;
         /** @type {HTMLImageElement|null} */
         #imageEl;
+        /** @type {HTMLAnchorElement|null} */
+        #imageLink;
 
         /** @type {object|null} Current request data */
         #current = null;
@@ -326,10 +336,13 @@
             this.#denyBtn     = document.getElementById('eim-riar-deny-btn');
             this.#saveNotice  = document.getElementById('eim-riar-save-notice');
             this.#approvedInfo = document.getElementById('eim-riar-approved-info');
-            this.#cgLink      = document.getElementById('eim-riar-cg-link');
+            this.#ownerLink   = document.getElementById('eim-riar-owner-link');
+            this.#answers     = document.getElementById('eim-riar-answers');
+            this.#answersBody = document.getElementById('eim-riar-answers-body');
             this.#inviteeLink = document.getElementById('eim-riar-invitee-link');
             this.#imageWrap   = document.getElementById('eim-riar-modal-image');
             this.#imageEl     = document.getElementById('eim-riar-modal-img');
+            this.#imageLink   = document.getElementById('eim-riar-modal-img-link');
 
             if (!this.#overlay) return;
 
@@ -374,17 +387,21 @@
             this.#setField('eim-riar-edit-zip',         req.zipCode);
             this.#setField('eim-riar-edit-notes',       req.notes);
 
-            // Connection group link.
-            if (this.#cgLink) {
-                this.#cgLink.textContent = req.connectionGroupName || '—';
-                this.#cgLink.href        = req.connectionGroupUrl  || '#';
+            // Who asked.
+            if (this.#ownerLink) {
+                this.#ownerLink.textContent = req.requestedBy || '—';
+                if (req.requestedByUrl) this.#ownerLink.href = req.requestedByUrl;
+                else this.#ownerLink.removeAttribute('href');
             }
+
+            this.#renderAnswers(req.answers ?? []);
 
             // Image.
             if (this.#imageWrap && this.#imageEl) {
                 if (req.imageThumbUrl) {
                     this.#imageEl.src       = req.imageThumbUrl;
-                    this.#imageEl.title     = req.firstName + ' ' + req.lastName;
+                    this.#imageEl.alt       = `Photo of ${req.firstName} ${req.lastName}`;
+                    if (this.#imageLink) this.#imageLink.href = req.imageFullUrl || req.imageThumbUrl;
                     this.#imageWrap.style.display = '';
                 } else {
                     this.#imageWrap.style.display = 'none';
@@ -395,9 +412,27 @@
             this.#updateStatusUI(req.status, req.approvedInviteeUrl);
         }
 
+        /** The person's RSVP answers, as text (guests typed some of it). */
+        #renderAnswers(answers) {
+            if (!this.#answers || !this.#answersBody) return;
+
+            this.#answers.hidden = answers.length === 0;
+            this.#answersBody.replaceChildren(...answers.map(({ label, value }) => {
+                const row  = document.createElement('tr');
+                const head = document.createElement('th');
+                const cell = document.createElement('td');
+                head.scope       = 'row';
+                head.textContent = label;
+                cell.textContent = value;
+                row.append(head, cell);
+                return row;
+            }));
+        }
+
+        /** Only a pending request can be changed, approved or denied. */
         #updateStatusUI(status, inviteeUrl = null) {
+            const isPending  = status === 'pending';
             const isApproved = status === 'approved';
-            const isDenied   = status === 'denied';
 
             if (this.#approvedInfo) {
                 this.#approvedInfo.style.display = isApproved ? '' : 'none';
@@ -405,19 +440,33 @@
             if (this.#inviteeLink && inviteeUrl) {
                 this.#inviteeLink.href = inviteeUrl;
             }
+            this.#answers?.querySelector('.eim-riar-answers-help')?.toggleAttribute('hidden', !isPending);
 
             if (this.#approveBtn) {
-                this.#approveBtn.disabled    = isApproved;
+                this.#approveBtn.disabled    = !isPending;
                 this.#approveBtn.textContent = isApproved ? 'Approved' : 'Approve';
             }
             if (this.#denyBtn) {
-                this.#denyBtn.disabled    = isDenied && !isApproved;
-                this.#denyBtn.textContent = isDenied ? 'Denied' : 'Deny';
+                this.#denyBtn.disabled    = !isPending;
+                this.#denyBtn.textContent = status === 'denied' ? 'Denied' : 'Deny';
+            }
+            if (this.#saveBtn) {
+                this.#saveBtn.disabled = !isPending;
             }
         }
 
+        /** Whether a field differs from what the row was opened with (or last saved as). */
+        #isDirty() {
+            const req = this.#current ?? {};
+            return Object.entries({
+                'first-name': req.firstName, 'last-name': req.lastName, email: req.email, phone: req.phone,
+                street: req.streetAddress, city: req.city, state: req.state, zip: req.zipCode, notes: req.notes,
+            }).some(([id, value]) => (document.getElementById(`eim-riar-edit-${id}`)?.value ?? '') !== (value ?? ''));
+        }
+
+        /** @returns {Promise<boolean>} Whether the changes were saved. */
         async #save() {
-            if (!this.#current || !this.#form) return;
+            if (!this.#current || !this.#form) return false;
 
             const formData = new FormData(this.#form);
             formData.set('action', 'eim_update_invitee_request');
@@ -435,19 +484,19 @@
                 const { success, data } = await response.json();
 
                 if (!success) {
-                    this.#showSaveNotice('Could not save changes.', 'error');
-                    return;
+                    this.#showSaveNotice(data?.message ?? 'Could not save changes.', 'error');
+                    return false;
                 }
 
                 // Reflect saved data in the table row.
                 const row = document.querySelector(`tr[data-riar-id="${this.#current.id}"]`);
                 if (row && data?.data) {
                     const saved = data.data;
-                    const cells = row.querySelectorAll('td');
-                    if (cells[1]) cells[1].textContent = saved.first_name ?? '';
-                    if (cells[2]) cells[2].textContent = saved.last_name  ?? '';
-                    if (cells[3]) cells[3].textContent = saved.email      ?? '';
-                    if (cells[4]) cells[4].textContent = saved.phone      || '—';
+                    // By class: the two lists have different leading columns.
+                    for (const field of ['first_name', 'last_name', 'email', 'phone']) {
+                        const cell = row.querySelector(`.eim-riar-${field.replace('_', '-')}`);
+                        if (cell) cell.textContent = saved[field] || '—';
+                    }
 
                     // Update the cached data-request attribute.
                     const cached = this.#parseRowData(row);
@@ -464,13 +513,17 @@
                             notes:         saved.notes ?? cached.notes,
                         });
                         row.dataset.request = JSON.stringify(cached);
+                        this.#current = cached;
+                        this.#populate(cached);
                     }
                 }
 
                 this.#showSaveNotice('Changes saved.', 'success');
+                return true;
             } catch (err) {
                 console.error('[EIM] Save request failed:', err);
                 this.#showSaveNotice('Save failed. Please try again.', 'error');
+                return false;
             } finally {
                 this.#saveBtn.disabled = false;
             }
@@ -479,7 +532,12 @@
         async #approve() {
             if (!this.#current) return;
 
+            // A correction typed but not saved belongs to the approved guest too.
+            if (this.#isDirty() && !(await this.#save())) return;
+
             this.#approveBtn.disabled = true;
+            this.#denyBtn.disabled    = true;
+            this.#hideSaveNotice();
 
             try {
                 const body = new URLSearchParams({
@@ -496,8 +554,9 @@
                 const { success, data } = await response.json();
 
                 if (!success) {
-                    this.#showSaveNotice('Could not approve request. Please try again.', 'error');
+                    this.#showSaveNotice(data?.message ?? 'Could not approve request. Please try again.', 'error');
                     this.#approveBtn.disabled = false;
+                    this.#denyBtn.disabled    = false;
                     return;
                 }
 
@@ -507,19 +566,22 @@
                 this.#updateStatusUI('approved', data.invitee_url);
 
                 // Update the status cell in the table row.
-                this.#updateRowStatus(this.#current.id, 'approved', data.badge_html);
+                this.#updateRowStatus(this.#current.id, 'approved', data.badge_html, data.invitee_url);
 
             } catch (err) {
                 console.error('[EIM] Approve request failed:', err);
                 this.#showSaveNotice('Approve failed. Please try again.', 'error');
                 this.#approveBtn.disabled = false;
+                this.#denyBtn.disabled    = false;
             }
         }
 
         async #deny() {
             if (!this.#current) return;
 
-            this.#denyBtn.disabled = true;
+            this.#approveBtn.disabled = true;
+            this.#denyBtn.disabled    = true;
+            this.#hideSaveNotice();
 
             try {
                 const body = new URLSearchParams({
@@ -536,8 +598,9 @@
                 const { success, data } = await response.json();
 
                 if (!success) {
-                    this.#showSaveNotice('Could not deny request. Please try again.', 'error');
-                    this.#denyBtn.disabled = false;
+                    this.#showSaveNotice(data?.message ?? 'Could not deny request. Please try again.', 'error');
+                    this.#approveBtn.disabled = false;
+                    this.#denyBtn.disabled    = false;
                     return;
                 }
 
@@ -549,12 +612,13 @@
             } catch (err) {
                 console.error('[EIM] Deny request failed:', err);
                 this.#showSaveNotice('Deny failed. Please try again.', 'error');
-                this.#denyBtn.disabled = false;
+                this.#approveBtn.disabled = false;
+                this.#denyBtn.disabled    = false;
             }
         }
 
         /** Patches the status badge cell and cached data attribute on the matching row. */
-        #updateRowStatus(id, status, badgeHtml) {
+        #updateRowStatus(id, status, badgeHtml, inviteeUrl = null) {
             const row = document.querySelector(`tr[data-riar-id="${id}"]`);
             if (!row) return;
 
@@ -564,6 +628,7 @@
             const cached = this.#parseRowData(row);
             if (cached) {
                 cached.status = status;
+                cached.approvedInviteeUrl = inviteeUrl;
                 row.dataset.request = JSON.stringify(cached);
             }
         }
@@ -592,7 +657,10 @@
             this.#saveNotice.style.color  = type === 'error' ? '#d63638' : '#3c763d';
             this.#saveNotice.style.display = '';
             window.clearTimeout(this._noticeTimer);
-            this._noticeTimer = window.setTimeout(() => this.#hideSaveNotice(), 4000);
+            // An error stays until the next action: it can say what to do about it.
+            if (type !== 'error') {
+                this._noticeTimer = window.setTimeout(() => this.#hideSaveNotice(), 4000);
+            }
         }
 
         #hideSaveNotice() {

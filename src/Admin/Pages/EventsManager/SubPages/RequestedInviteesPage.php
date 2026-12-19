@@ -8,14 +8,18 @@ if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Admin\AbstractAdminPage;
 use EventsInviteManager\Admin\AdminMenu;
+use EventsInviteManager\Admin\RendersGuestRequests;
 use EventsInviteManager\Models\RequestedInviteeAddOn;
+use EventsInviteManager\Services\GuestRequestNotice;
 
 /**
- * Manages the Requested Invitee Add-Ons list: frontend-submitted requests for new
- * connection-group members that require admin approval before being created.
+ * Manages the Requested Invitee Add-Ons list: additional guests asked for on
+ * the guest dashboard, with their RSVP answers, waiting to be approved or denied.
  */
 final class RequestedInviteesPage extends AbstractAdminPage
 {
+    use RendersGuestRequests;
+
     /**
      * Dispatches non-AJAX form actions for this tab.
      *
@@ -27,6 +31,7 @@ final class RequestedInviteesPage extends AbstractAdminPage
         match ($action) {
             'delete_riar'       => $this->handleDelete(),
             'bulk_delete_riars' => $this->handleBulkDelete(),
+            'save_riar_notice'  => $this->handleSaveNotice(),
             default             => null,
         };
     }
@@ -71,8 +76,9 @@ final class RequestedInviteesPage extends AbstractAdminPage
     /**
      * Handles wp_ajax_eim_approve_invitee_request.
      *
-     * Approves a request: creates the invitee, adds to connection group, auto-RSVPs
-     * if invitation group context is present. Returns the updated status badge HTML.
+     * Approves a request: the person joins the invitation with their answers saved
+     * as their RSVP. Returns the updated status badge HTML, or a message saying why
+     * nothing was changed.
      *
      * @return void
      */
@@ -88,7 +94,10 @@ final class RequestedInviteesPage extends AbstractAdminPage
         $result = RequestedInviteeAddOn::approve($id);
 
         if (!$result['success']) {
-            wp_send_json_error($result['error'] ?? 'unknown_error');
+            wp_send_json_error([
+                'code'    => $result['error'] ?? 'unknown_error',
+                'message' => $this->approvalErrorMessage($result['error'] ?? '', $result['message'] ?? ''),
+            ]);
         }
 
         $inviteeUrl = AdminMenu::tabUrl(AdminMenu::TAB_INVITEES, [
@@ -100,7 +109,7 @@ final class RequestedInviteesPage extends AbstractAdminPage
             'status'      => 'approved',
             'invitee_id'  => $result['invitee_id'],
             'invitee_url' => $inviteeUrl,
-            'badge_html'  => $this->statusBadge('approved'),
+            'badge_html'  => $this->guestRequestBadge(RequestedInviteeAddOn::find($id)),
         ]);
     }
 
@@ -122,12 +131,12 @@ final class RequestedInviteesPage extends AbstractAdminPage
         $id = (int) ($_POST['id'] ?? 0);
 
         if (!RequestedInviteeAddOn::deny($id)) {
-            wp_send_json_error('update_failed');
+            wp_send_json_error(['code' => 'already_reviewed', 'message' => $this->approvalErrorMessage('already_reviewed')]);
         }
 
         wp_send_json_success([
             'status'     => 'denied',
-            'badge_html' => $this->statusBadge('denied'),
+            'badge_html' => $this->guestRequestBadge(RequestedInviteeAddOn::find($id)),
         ]);
     }
 
@@ -146,12 +155,13 @@ final class RequestedInviteesPage extends AbstractAdminPage
             wp_send_json_error('Insufficient permissions.', 403);
         }
 
-        $id = (int) ($_POST['id'] ?? 0);
+        $id    = (int) ($_POST['id'] ?? 0);
+        $email = trim((string) wp_unslash($_POST['email'] ?? ''));
 
         $data = [
             'first_name'     => sanitize_text_field(wp_unslash($_POST['first_name'] ?? '')),
             'last_name'      => sanitize_text_field(wp_unslash($_POST['last_name'] ?? '')),
-            'email'          => sanitize_email(wp_unslash($_POST['email'] ?? '')),
+            'email'          => sanitize_email($email),
             'phone'          => sanitize_text_field(wp_unslash($_POST['phone'] ?? '')),
             'street_address' => sanitize_text_field(wp_unslash($_POST['street_address'] ?? '')),
             'city'           => sanitize_text_field(wp_unslash($_POST['city'] ?? '')),
@@ -160,16 +170,16 @@ final class RequestedInviteesPage extends AbstractAdminPage
             'notes'          => sanitize_textarea_field(wp_unslash($_POST['notes'] ?? '')),
         ];
 
-        if (empty($data['first_name']) || empty($data['last_name']) || empty($data['email'])) {
-            wp_send_json_error('required_fields');
+        if ($data['first_name'] === '' || $data['last_name'] === '') {
+            wp_send_json_error(['code' => 'required_fields', 'message' => 'A first and last name are required.']);
         }
 
-        if (!is_email($data['email'])) {
-            wp_send_json_error('invalid_email');
+        if ($email !== '' && !is_email($email)) {
+            wp_send_json_error(['code' => 'invalid_email', 'message' => 'Enter a valid email address, or leave it blank.']);
         }
 
         if (!RequestedInviteeAddOn::update($id, $data)) {
-            wp_send_json_error('update_failed');
+            wp_send_json_error(['code' => 'update_failed', 'message' => 'Could not save the changes. Please try again.']);
         }
 
         wp_send_json_success(['data' => $data]);
@@ -214,15 +224,20 @@ final class RequestedInviteesPage extends AbstractAdminPage
             <?php $this->renderNotice($message, $error); ?>
 
             <p class="description" style="margin-bottom:16px;">
-                These are requests submitted by invitees on the front-end RSVP form to add a new person to their connection group.
-                Review the details and approve or deny each request.
+                Additional guests asked for by invitees on their dashboard, after sending their own RSVP.
+                Approving adds the person to the invitation with the answers, contact details and photo sent in the request;
+                denying keeps it on record.
+                Guests see the result on their dashboard. Only invitations you switch on can ask: use the
+                &ldquo;Additional Guest&rdquo; column in the event&rsquo;s Invited Invitees list.
             </p>
+
+            <?php $this->renderNoticeForm(); ?>
 
             <?php $this->renderSearchBar(
                 'eim-riar-search',
                 'eim-riar-count',
                 'eim-riar-loading',
-                'Search by name, email, or group…',
+                'Search by name, email, or who asked…',
                 $total,
                 $search,
                 [
@@ -230,7 +245,7 @@ final class RequestedInviteesPage extends AbstractAdminPage
                     ['value' => 'last_name',         'label' => 'Last Name'],
                     ['value' => 'email',             'label' => 'Email'],
                     ['value' => 'phone',             'label' => 'Phone'],
-                    ['value' => 'connection_group',  'label' => 'Connection Group'],
+                    ['value' => 'connection_group',  'label' => 'Requested By'],
                     ['value' => 'event',             'label' => 'Event'],
                     ['value' => 'status',            'label' => 'Status'],
                 ],
@@ -256,7 +271,7 @@ final class RequestedInviteesPage extends AbstractAdminPage
                         <th style="width:8%;"><?= $this->sortLink('Last Name', 'last_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
                         <th style="width:13%;"><?= $this->sortLink('Email', 'email', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
                         <th style="width:9%;"><?= $this->sortLink('Phone', 'phone', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
-                        <th style="width:14%;"><?= $this->sortLink('Connection Group', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
+                        <th style="width:14%;"><?= $this->sortLink('Requested By', 'connection_group_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
                         <th style="width:14%;"><?= $this->sortLink('Event', 'event_name', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
                         <th style="width:7%;">Details</th>
                         <th style="width:9%;"><?= $this->sortLink('Status', 'status', AdminMenu::PAGE_EVENTS_MANAGER, $sort, $order, $search, ['tab' => AdminMenu::TAB_REQUESTED_INVITEES]); ?></th>
@@ -271,11 +286,11 @@ final class RequestedInviteesPage extends AbstractAdminPage
             <?php $this->renderPaginationBar('eim-riar-search'); ?>
 
             <?php if (empty($requests) && $search === ''): ?>
-                <p style="margin-top:12px;">No add-on requests yet. They will appear here when invitees submit them via the front-end RSVP form.</p>
+                <p style="margin-top:12px;">No add-on requests yet. They will appear here when invitees send them from their dashboard.</p>
             <?php endif; ?>
         </div>
 
-        <?php $this->renderModal(); ?>
+        <?php $this->renderGuestRequestModal(); ?>
         <?php
     }
 
@@ -295,7 +310,6 @@ final class RequestedInviteesPage extends AbstractAdminPage
         }
 
         foreach ($requests as $i => $req) {
-            $cgUrl      = AdminMenu::tabUrl(AdminMenu::TAB_CONNECTION_GROUPS, ['action' => 'edit', 'id' => $req->connectionGroupId]);
             $eventUrl   = $req->eventId
                 ? AdminMenu::tabUrl(AdminMenu::TAB_EVENTS, ['action' => 'edit', 'id' => $req->eventId])
                 : null;
@@ -304,55 +318,14 @@ final class RequestedInviteesPage extends AbstractAdminPage
                 'eim_delete_riar_' . $req->id
             );
 
-            $thumbUrl = $req->imageAttachmentId > 0
-                ? (string) wp_get_attachment_image_url($req->imageAttachmentId, 'thumbnail')
-                : '';
-            $fullUrl = $req->imageAttachmentId > 0
-                ? (string) wp_get_attachment_image_url($req->imageAttachmentId, 'full')
-                : '';
-
-            $inviteeUrl = $req->approvedInviteeId
-                ? AdminMenu::tabUrl(AdminMenu::TAB_INVITEES, ['action' => 'edit', 'id' => $req->approvedInviteeId])
-                : null;
-
-            $requestData = wp_json_encode([
-                'id'                  => $req->id,
-                'firstName'           => $req->firstName,
-                'lastName'            => $req->lastName,
-                'email'               => $req->email,
-                'phone'               => $req->phone,
-                'streetAddress'       => $req->streetAddress,
-                'city'                => $req->city,
-                'state'               => $req->state,
-                'zipCode'             => $req->zipCode,
-                'imageThumbUrl'       => $thumbUrl,
-                'imageFullUrl'        => $fullUrl,
-                'notes'               => $req->notes,
-                'status'              => $req->status,
-                'connectionGroupId'   => $req->connectionGroupId,
-                'connectionGroupName' => $req->connectionGroupName,
-                'connectionGroupUrl'  => $cgUrl,
-                'eventId'             => $req->eventId,
-                'eventName'           => $req->eventName,
-                'eventUrl'            => $eventUrl,
-                'approvedInviteeId'   => $req->approvedInviteeId,
-                'approvedInviteeUrl'  => $inviteeUrl,
-                'createdAt'           => $req->createdAt,
-            ]);
             ?>
-            <tr data-riar-id="<?= esc_attr($req->id); ?>" data-request="<?= esc_attr($requestData); ?>">
+            <tr data-riar-id="<?= esc_attr($req->id); ?>" data-request="<?= esc_attr($this->guestRequestData($req)); ?>">
                 <?= $this->renderLeadingCells('eim-riars-bulk-form', 'riars', $req->id, $req->fullName(), $offset + $i + 1); ?>
-                <td><?= esc_html($req->firstName); ?></td>
-                <td><?= esc_html($req->lastName); ?></td>
-                <td><?= esc_html($req->email); ?></td>
-                <td><?= esc_html($req->phone ?: '—'); ?></td>
-                <td>
-                    <?php if ($req->connectionGroupName): ?>
-                        <a href="<?= esc_url($cgUrl); ?>"><?= esc_html($req->connectionGroupName); ?></a>
-                    <?php else: ?>
-                        <span style="color:#999;">—</span>
-                    <?php endif; ?>
-                </td>
+                <td class="eim-riar-first-name"><?= esc_html($req->firstName); ?></td>
+                <td class="eim-riar-last-name"><?= esc_html($req->lastName); ?></td>
+                <td class="eim-riar-email"><?= esc_html($req->email ?: '—'); ?></td>
+                <td class="eim-riar-phone"><?= esc_html($req->phone ?: '—'); ?></td>
+                <td><?= $this->guestRequestOwnerLink($req); ?></td>
                 <td>
                     <?php if ($req->eventName && $eventUrl): ?>
                         <a href="<?= esc_url($eventUrl); ?>"><?= esc_html($req->eventName); ?></a>
@@ -368,7 +341,7 @@ final class RequestedInviteesPage extends AbstractAdminPage
                     </button>
                 </td>
                 <td class="eim-riar-status-cell">
-                    <?= $this->statusBadge($req->status); ?>
+                    <?= $this->guestRequestBadge($req); ?>
                 </td>
                 <td>
                     <span style="white-space:nowrap;"><?= esc_html(date('M j, Y', strtotime($req->createdAt))); ?></span>
@@ -382,107 +355,50 @@ final class RequestedInviteesPage extends AbstractAdminPage
         }
     }
 
-    /**
-     * Renders the details/edit modal markup (hidden; JS populates and shows it).
-     *
-     * @return void
-     */
-    private function renderModal(): void
+    /** Where the "a guest was requested" email goes. */
+    private function renderNoticeForm(): void
     {
+        $saved = (string) get_option(GuestRequestNotice::OPTION_EMAILS, '');
+        $admin = (string) get_option('admin_email', '');
         ?>
-        <div id="eim-riar-modal-overlay" class="eim-modal-overlay" hidden aria-hidden="true">
-            <div id="eim-riar-modal"
-                 class="eim-modal-dialog"
-                 role="dialog"
-                 aria-modal="true"
-                 aria-labelledby="eim-riar-modal-title">
-
-                <div class="eim-modal-header">
-                    <h2 id="eim-riar-modal-title" style="margin:0;">Request Details</h2>
-                    <button type="button"
-                            id="eim-riar-modal-close"
-                            class="eim-modal-close button-link"
-                            aria-label="Close">&#x2715;</button>
-                </div>
-
-                <div class="eim-modal-body">
-
-                    <div id="eim-riar-modal-image" style="margin-bottom:16px;display:none;">
-                        <img id="eim-riar-modal-img" src="" alt="" style="max-width:80px;max-height:80px;border-radius:4px;object-fit:cover;">
-                    </div>
-
-                    <form id="eim-riar-edit-form" novalidate>
-                        <input type="hidden" id="eim-riar-edit-id" name="id" value="">
-
-                        <div class="eim-modal-field-grid">
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-first-name">First Name <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="text" id="eim-riar-edit-first-name" name="first_name" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-last-name">Last Name <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="text" id="eim-riar-edit-last-name" name="last_name" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-email">Email <span aria-hidden="true" style="color:#d63638;">*</span></label>
-                                <input type="email" id="eim-riar-edit-email" name="email" class="regular-text" required>
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-phone">Phone</label>
-                                <input type="text" id="eim-riar-edit-phone" name="phone" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field eim-modal-field--full">
-                                <label for="eim-riar-edit-street">Street Address</label>
-                                <input type="text" id="eim-riar-edit-street" name="street_address" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-city">City</label>
-                                <input type="text" id="eim-riar-edit-city" name="city" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-state">State</label>
-                                <input type="text" id="eim-riar-edit-state" name="state" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field">
-                                <label for="eim-riar-edit-zip">ZIP Code</label>
-                                <input type="text" id="eim-riar-edit-zip" name="zip_code" class="regular-text">
-                            </div>
-                            <div class="eim-modal-field eim-modal-field--full">
-                                <label for="eim-riar-edit-notes">Notes about this person</label>
-                                <textarea id="eim-riar-edit-notes" name="notes" rows="3" class="large-text"></textarea>
-                            </div>
-                        </div>
-
-                        <div id="eim-riar-cg-info" style="margin-top:12px;padding:10px 12px;background:#f6f7f7;border-radius:4px;font-size:13px;">
-                            <strong>Connection Group:</strong>
-                            <a id="eim-riar-cg-link" href="#"></a>
-                        </div>
-
-                        <div id="eim-riar-approved-info" style="margin-top:10px;display:none;padding:10px 12px;background:#edfaef;border-radius:4px;font-size:13px;">
-                            <strong>Approved &mdash; Invitee created:</strong>
-                            <a id="eim-riar-invitee-link" href="#">View Invitee</a>
-                        </div>
-                    </form>
-                </div>
-
-                <div class="eim-modal-footer">
-                    <div class="eim-modal-footer-left">
-                        <button type="button" id="eim-riar-save-btn" class="button button-secondary">Save Changes</button>
-                        <span id="eim-riar-save-notice" style="margin-left:8px;font-size:13px;display:none;"></span>
-                    </div>
-                    <div class="eim-modal-footer-right">
-                        <button type="button" id="eim-riar-deny-btn" class="button" style="margin-right:6px;">Deny</button>
-                        <button type="button" id="eim-riar-approve-btn" class="button button-primary">Approve</button>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <form method="post" action="<?= esc_url(AdminMenu::tabUrl(AdminMenu::TAB_REQUESTED_INVITEES)); ?>" style="margin-bottom:16px;">
+            <?php wp_nonce_field('eim_save_riar_notice'); ?>
+            <input type="hidden" name="eim_action" value="save_riar_notice">
+            <label for="eim-riar-notice-emails"><strong>Email new requests to</strong></label><br>
+            <input type="text"
+                   id="eim-riar-notice-emails"
+                   name="notice_emails"
+                   class="regular-text"
+                   value="<?= esc_attr($saved); ?>"
+                   placeholder="<?= esc_attr($admin); ?>">
+            <button type="submit" class="button">Save</button>
+            <p class="description">Separate several addresses with commas. Left blank, they go to the site&rsquo;s admin email<?= $admin !== '' ? ' (' . esc_html($admin) . ')' : ''; ?>.</p>
+        </form>
         <?php
     }
 
     // -------------------------------------------------------------------------
     // Form submission handlers
     // -------------------------------------------------------------------------
+
+    private function handleSaveNotice(): void
+    {
+        if (!wp_verify_nonce($_POST['_wpnonce'] ?? '', 'eim_save_riar_notice')) {
+            wp_die('Security check failed.');
+        }
+
+        $emails = GuestRequestNotice::parse(sanitize_text_field(wp_unslash($_POST['notice_emails'] ?? '')));
+
+        if ($emails['invalid'] !== []) {
+            wp_redirect(AdminMenu::tabUrl(AdminMenu::TAB_REQUESTED_INVITEES, ['eim_error' => 'riar_notice_invalid']));
+            exit;
+        }
+
+        update_option(GuestRequestNotice::OPTION_EMAILS, implode(', ', $emails['valid']), false);
+
+        wp_redirect(AdminMenu::tabUrl(AdminMenu::TAB_REQUESTED_INVITEES, ['eim_message' => 'riar_notice_saved']));
+        exit;
+    }
 
     private function handleDelete(): void
     {
@@ -528,26 +444,20 @@ final class RequestedInviteesPage extends AbstractAdminPage
     // Private utilities
     // -------------------------------------------------------------------------
 
-    /**
-     * Returns an inline HTML badge for a request status value.
-     *
-     * @param string $status 'pending' | 'approved' | 'denied'
-     * @return string
-     */
-    private function statusBadge(string $status): string
+    /** What to tell the admin when RequestedInviteeAddOn::approve() refuses (nothing was changed). */
+    private function approvalErrorMessage(string $error, string $detail = ''): string
     {
-        [$bg, $color, $label] = match ($status) {
-            'approved' => ['#dff0d8', '#3c763d', 'Approved'],
-            'denied'   => ['#f2dede', '#a94442', 'Denied'],
-            default    => ['#fcf8e3', '#8a6d3b', 'Pending'],
+        return match ($error) {
+            'not_found'          => 'This request no longer exists. Reload the page.',
+            'already_approved',
+            'already_reviewed'   => 'This request was already reviewed, or the guest cancelled it. Reload the page to see its status.',
+            'invitation_missing' => 'The invitation this request came from no longer exists, or has no QR code.',
+            'event_full'         => 'The event has reached its maximum number of invitees. Raise the maximum on the event, then approve again.',
+            'email_in_use'       => 'That email address belongs to another invitee. Correct or clear it, then approve again.',
+            'already_invited'    => 'This person is already invited to this event.',
+            'answers_outdated'   => trim('Their answers no longer fit the event. ' . $detail) . ' Put the missing option back and approve again, or deny this request and ask them to send a new one.',
+            default              => 'Could not approve the request. Nothing was changed; please try again.',
         };
-
-        return sprintf(
-            '<span class="eim-status-badge" style="background:%s;color:%s;padding:2px 8px;border-radius:3px;font-size:12px;white-space:nowrap;">%s</span>',
-            esc_attr($bg),
-            esc_attr($color),
-            esc_html($label)
-        );
     }
 
     /**

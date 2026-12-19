@@ -7,6 +7,7 @@ namespace EventsInviteManager\Models;
 if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Database\DatabaseManager;
+use EventsInviteManager\Services\GuestText;
 
 /**
  * Where one person will stay for a parent invitation's family of events,
@@ -136,7 +137,7 @@ final class RsvpStay
     public static function normalize(mixed $input, array $validLodgingIds): array
     {
         $choice  = is_array($input) && is_string($input['choice'] ?? null) ? trim($input['choice']) : '';
-        $details = is_array($input) && isset($input['details']) ? sanitize_textarea_field((string) $input['details']) : '';
+        $details = is_array($input) && isset($input['details']) ? GuestText::clean($input['details']) : '';
 
         if ($choice === self::CHOICE_UNDISCLOSED) {
             return ['value' => ['choice' => $choice, 'lodging_id' => null, 'details' => ''], 'errors' => []];

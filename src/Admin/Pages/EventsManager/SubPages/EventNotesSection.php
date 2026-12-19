@@ -13,6 +13,7 @@ use EventsInviteManager\Models\Category;
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\EventNote;
 use EventsInviteManager\Models\FileAttachment;
+use EventsInviteManager\Services\CsvWriter;
 
 /**
  * The Notes tab on the event edit screen.
@@ -625,8 +626,8 @@ final class EventNotesSection extends AbstractAdminPage
      */
     public function writeEventExportCsv($out, Event $event): void
     {
-        fputcsv($out, []);
-        fputcsv($out, ['SECTION', 'NOTES']);
+        CsvWriter::row($out, []);
+        CsvWriter::row($out, ['SECTION', 'NOTES']);
         $this->writeCsvRows($out, $this->exportRows($event));
     }
 
@@ -776,10 +777,10 @@ final class EventNotesSection extends AbstractAdminPage
      */
     private function writeCsvRows($out, array $rows): void
     {
-        fputcsv($out, ['Note ID', 'Event ID', 'Event', 'Event Type', 'Note', 'Categories', 'Files', 'Created', 'Last Edited', 'Author']);
+        CsvWriter::row($out, ['Note ID', 'Event ID', 'Event', 'Event Type', 'Note', 'Categories', 'Files', 'Created', 'Last Edited', 'Author']);
 
         foreach ($rows as $row) {
-            fputcsv($out, [
+            CsvWriter::row($out, [
                 $row['id'],
                 $row['event_id'],
                 $row['event_name'],

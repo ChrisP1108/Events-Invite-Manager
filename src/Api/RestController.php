@@ -6,6 +6,7 @@ namespace EventsInviteManager\Api;
 
 if (!defined('ABSPATH')) exit;
 
+use EventsInviteManager\Services\GuestText;
 use EventsInviteManager\Services\RsvpFlowResolver;
 
 /**
@@ -22,7 +23,9 @@ use EventsInviteManager\Services\RsvpFlowResolver;
  *   GET  /wp-json/eim/v1/newsletters          → NewsletterController::handleNewsletters
  *   GET  /wp-json/eim/v1/registry             → RegistryController::handleRegistry
  *   POST /wp-json/eim/v1/registry/purchase    → RegistryController::handleRegistryPurchase
+ *   GET  /wp-json/eim/v1/request-guest        → GuestRequestController::handleGetGuestRequests
  *   POST /wp-json/eim/v1/request-guest        → GuestRequestController::handleRequestGuest
+ *   POST /wp-json/eim/v1/request-guest/cancel → GuestRequestController::handleCancelGuestRequest
  *   GET  /wp-json/eim/v1/messages             → MessagesController::handleGetMessages
  *   POST /wp-json/eim/v1/messages             → MessagesController::handlePostMessage
  *   GET  /wp-json/eim/v1/rsvp-bundle          → RsvpBundleController::handleGetBundle
@@ -149,20 +152,33 @@ class RestController
             ]);
 
             register_rest_route(self::NAMESPACE, '/request-guest', [
+                [
+                    'methods'             => 'GET',
+                    'callback'            => [$this->guestRequest, 'handleGetGuestRequests'],
+                    'permission_callback' => '__return_true',
+                    'args'                => [
+                        'confirmation_code' => ['required' => true, 'type' => 'string', 'sanitize_callback' => 'sanitize_text_field'],
+                    ],
+                ],
+                [
+                    'methods'             => 'POST',
+                    'callback'            => [$this->guestRequest, 'handleRequestGuest'],
+                    'permission_callback' => '__return_true',
+                    // Everything else is cleaned and validated field by field in the
+                    // controller, so each problem comes back beside its own field.
+                    'args'                => [
+                        'confirmation_code' => ['required' => true, 'type' => 'string', 'sanitize_callback' => 'sanitize_text_field'],
+                    ],
+                ],
+            ]);
+
+            register_rest_route(self::NAMESPACE, '/request-guest/cancel', [
                 'methods'             => 'POST',
-                'callback'            => [$this->guestRequest, 'handleRequestGuest'],
+                'callback'            => [$this->guestRequest, 'handleCancelGuestRequest'],
                 'permission_callback' => '__return_true',
                 'args'                => [
-                    'confirmation_code' => ['required' => true,  'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'first_name'        => ['required' => true,  'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'last_name'         => ['required' => true,  'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'email'             => ['required' => true,  'type' => 'string',  'sanitize_callback' => 'sanitize_email'],
-                    'phone'             => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'street_address'    => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'city'              => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'state'             => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'zip_code'          => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
-                    'notes'             => ['required' => false, 'type' => 'string',  'sanitize_callback' => 'sanitize_textarea_field'],
+                    'confirmation_code' => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
+                    'request_id'        => ['required' => true, 'type' => 'integer', 'sanitize_callback' => 'absint'],
                 ],
             ]);
 
@@ -185,7 +201,7 @@ class RestController
                 'args'                => [
                     'confirmation_code' => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_text_field'],
                     'event_id'          => ['required' => false, 'type' => 'integer', 'sanitize_callback' => 'absint'],
-                    'message'           => ['required' => true, 'type' => 'string',  'sanitize_callback' => 'sanitize_textarea_field'],
+                    'message'           => ['required' => true, 'type' => 'string',  'sanitize_callback' => [GuestText::class, 'clean']],
                 ],
             ]);
 
@@ -237,6 +253,8 @@ class RestController
                                 'food_option_id'      => ['type' => 'integer'],
                                 'beverage_option_id'  => ['type' => 'integer'],
                                 'dietary_notes'       => ['type' => 'string'],
+                                'is_vegetarian'       => ['type' => 'boolean'],
+                                'is_gluten_free'      => ['type' => 'boolean'],
                                 'lodging_id'          => ['type' => 'integer'],
                                 'lodging_is_other'    => ['type' => 'boolean'],
                                 'lodging_undisclosed' => ['type' => 'boolean'],

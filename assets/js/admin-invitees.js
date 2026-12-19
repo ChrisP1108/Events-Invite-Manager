@@ -1255,6 +1255,9 @@
             const orderCancel = e.target.closest('.eim-cancel-order');
             if (orderCancel) { e.stopPropagation(); this.#hideOrderEditor(orderCancel); return; }
 
+            const guestRequests = e.target.closest('.eim-guest-requests-toggle');
+            if (guestRequests) { this.#toggleGuestRequests(guestRequests); return; }
+
             const orderSave = e.target.closest('.eim-save-order');
             if (orderSave) { e.stopPropagation(); this.#saveOrder(orderSave); return; }
 
@@ -1434,6 +1437,38 @@
         }
 
         /**
+         * Turns additional guest requests on or off for one invitation.
+         *
+         * @param {HTMLButtonElement} button The `.eim-guest-requests-toggle` button that was clicked.
+         * @returns {Promise<void>}
+         */
+        async #toggleGuestRequests(button) {
+            const allowed = button.getAttribute('aria-checked') !== 'true';
+            button.disabled = true;
+
+            try {
+                const body = new FormData();
+                body.append('action',   'eim_toggle_guest_requests');
+                body.append('nonce',    config.event?.guestRequestsNonce || '');
+                body.append('group_id', button.dataset.groupId);
+                body.append('allowed',  allowed ? '1' : '0');
+
+                const resp = await fetch(ajaxurl, { method: 'POST', credentials: 'same-origin', body });
+                const { success } = await resp.json();
+
+                if (!success) throw new Error('refused');
+
+                button.setAttribute('aria-checked', allowed ? 'true' : 'false');
+                button.textContent = allowed ? 'On' : 'Off';
+            } catch (err) {
+                console.error('[EIM] Saving guest requests failed:', err);
+                alert('Could not save the setting. Please try again.');
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        /**
          * Updates every member's order badge and editor input within one group
          * to reflect a freshly-saved order map.
          *
@@ -1608,6 +1643,8 @@
         #order;
         /** @type {number} */
         #page = 1;
+        /** @type {number} Searches started; only the latest one's reply is shown. */
+        #requests = 0;
         /** @type {number} */
         #perPage = 10;
 
@@ -1651,6 +1688,7 @@
         }
 
         async #refresh() {
+            const request = ++this.#requests;
             if (this.#spinner) this.#spinner.classList.add('is-active');
             try {
                 const url = ajaxUrl('eim_sort_event_groups', {
@@ -1664,14 +1702,14 @@
                     per_page: this.#perPage,
                 });
                 const { success, data } = await (await fetch(url, { credentials: 'same-origin' })).json();
-                if (!success) return;
+                if (!success || request !== this.#requests) return; // a newer search is on its way
                 this.#tbody.innerHTML = data.html || '';
                 if (this.#count) this.#count.textContent = `${data.count} result${data.count === 1 ? '' : 's'}`;
                 this.#renderPagination(Number(data.total || 0));
             } catch (e) {
                 console.error('[EIM] Event groups sort/search failed:', e);
             } finally {
-                if (this.#spinner) this.#spinner.classList.remove('is-active');
+                if (this.#spinner && request === this.#requests) this.#spinner.classList.remove('is-active');
             }
         }
 

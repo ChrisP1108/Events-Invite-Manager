@@ -408,12 +408,12 @@ final class AboutPage extends AbstractAdminPage
             [
                 'icon'  => 'dashicons-admin-users',
                 'title' => 'Requested Invitee Add-Ons',
-                'body'  => 'Invitees can request additional guests be added to their invitation group via the REST API. Requests are queued in the Requested Invitees admin tab for review. Admins can approve (creating the invitee, adding them to the connection group and invitation group, and auto-RSVPing them as attending inside a DB transaction) or deny.',
+                'body'  => 'Invitations you allow it for can ask for one more guest, with that guest\'s RSVP answers and, if they like, an email, phone number, photo and postal address. Requests wait in the Requested Add-Ons admin tab, and a notice is emailed to the addresses set there. Approving creates the invitee with those details, adds them to the connection group and to the invitation for the parent and every child event, and saves their answers as their RSVP in one DB transaction, so the invitation stays complete. Denying keeps the request with that status. Switch it on per invitation in the Additional Guest column of the event\'s Invited Invitees list; it is off by default.',
             ],
             [
                 'icon'  => 'dashicons-rest-api',
                 'title' => 'REST API',
-                'body'  => 'Nine JSON endpoints power the front-end experience: GET /rsvp and POST /register drive the multi-step RSVP flow (rsvp_required → menu → lodging → dashboard) and both accept an optional event_id to act on a linked child event using the same confirmation code; GET /dashboard returns upcoming events, RSVP summaries, newsletters, registry, and each event\'s child_events summary; GET /newsletters and GET /registry serve content to dashboard visitors; POST /registry/purchase marks gifts as purchased; POST /request-guest submits guest requests; and GET + POST /messages handle invitee/admin conversation threads.',
+                'body'  => 'JSON endpoints power the front-end experience: GET /rsvp and POST /register drive the multi-step RSVP flow (rsvp_required → menu → lodging → dashboard) and both accept an optional event_id to act on a linked child event using the same confirmation code; GET /dashboard returns upcoming events, RSVP summaries, newsletters, registry, and each event\'s child_events summary; GET /newsletters and GET /registry serve content to dashboard visitors; POST /registry/purchase marks gifts as purchased; GET + POST /request-guest (and POST /request-guest/cancel) list, send and cancel additional guest requests; GET + POST /rsvp-bundle read and save the whole invitation at once; and GET + POST /messages handle invitee/admin conversation threads.',
             ],
             [
                 'icon'  => 'dashicons-admin-generic',
@@ -660,11 +660,21 @@ PHP;
 
             <div class="eim-about-endpoint">
                 <div class="eim-about-endpoint-header">
+                    <span class="eim-about-method" style="background:#2e7d32;">GET</span>
+                    <code>/wp-json/eim/v1/request-guest?confirmation_code={code}</code>
+                </div>
+                <div class="eim-about-endpoint-body">
+                    <p>Returns the invitation's additional guest <code>requests</code> with their status, whether another can be sent (<code>can_request</code>, <code>blocked_reason</code>), and the <code>form</code> for it: a <code>/rsvp-bundle</code> body for the new guest alone.</p>
+                </div>
+            </div>
+
+            <div class="eim-about-endpoint">
+                <div class="eim-about-endpoint-header">
                     <span class="eim-about-method">POST</span>
                     <code>/wp-json/eim/v1/request-guest</code>
                 </div>
                 <div class="eim-about-endpoint-body">
-                    <p>Submits a pending request to add an additional guest to the invitation group. Fields: <code>confirmation_code</code>, <code>first_name</code>, <code>last_name</code>, <code>email</code> (required), plus optional <code>phone</code>, <code>street_address</code>, <code>city</code>, <code>state</code>, <code>zip_code</code>, <code>notes</code>. Prevents duplicate pending requests for the same email.</p>
+                    <p>Requests an additional guest for an admin to approve. Fields: <code>confirmation_code</code>, <code>first_name</code>, <code>last_name</code>, and the guest's answers as <code>events</code>, <code>arrivals</code> and <code>stays</code> in <code>POST /rsvp-bundle</code>'s shape, plus optional <code>email</code>, <code>notes</code>, <code>phone</code>, <code>street_address</code>, <code>city</code>, <code>state</code>, <code>zip_code</code> and <code>photo</code> (a JPEG, PNG or WebP as a <code>data:</code> URL; it is redrawn and stored privately in the Media Library). One request can wait at a time. <code>POST /request-guest/cancel</code> with <code>request_id</code> withdraws it.</p>
                 </div>
             </div>
 

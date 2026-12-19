@@ -39,6 +39,8 @@ final class Invitee
      * @param ?int    $foodOptionId     Selected food menu item ID, or null.
      * @param ?int    $beverageOptionId Selected beverage menu item ID, or null.
      * @param string  $dietaryNotes     Free-text dietary notes.
+     * @param bool    $isVegetarian     "Vegetarian" checked on the RSVP form.
+     * @param bool    $isGlutenFree     "Gluten-Free" checked on the RSVP form.
      * @param ?string $foodConfirmedAt     MySQL datetime when the food selection was finalised, or null.
      * @param ?string $beverageConfirmedAt MySQL datetime when the beverage selection was finalised, or null.
      * @param ?int    $lodgingId           Selected lodging (EventLodging) ID, or null.
@@ -70,6 +72,8 @@ final class Invitee
         public readonly ?int    $foodOptionId,
         public readonly ?int    $beverageOptionId,
         public readonly string  $dietaryNotes,
+        public readonly bool    $isVegetarian,
+        public readonly bool    $isGlutenFree,
         public readonly ?string $foodConfirmedAt,
         public readonly ?string $beverageConfirmedAt,
         public readonly ?int    $lodgingId,
@@ -113,6 +117,8 @@ final class Invitee
                         gd.food_option_id        AS invitation_food_option_id,
                         gd.beverage_option_id    AS invitation_beverage_option_id,
                         gd.dietary_notes         AS invitation_dietary_notes,
+                        gd.is_vegetarian         AS invitation_is_vegetarian,
+                        gd.is_gluten_free        AS invitation_is_gluten_free,
                         gd.food_confirmed_at     AS invitation_food_confirmed_at,
                         gd.beverage_confirmed_at AS invitation_beverage_confirmed_at,
                         gd.lodging_id            AS invitation_lodging_id,
@@ -125,6 +131,7 @@ final class Invitee
                      SELECT egm.invitee_id, egm.group_id, egm.rsvp_status,
                             egm.registered_at, eig.invite_sent_at,
                             egm.food_option_id, egm.beverage_option_id, egm.dietary_notes,
+                            egm.is_vegetarian, egm.is_gluten_free,
                             egm.food_confirmed_at, egm.beverage_confirmed_at,
                             egm.lodging_id, egm.lodging_is_other, egm.lodging_undisclosed, egm.lodging_confirmed_at
                      FROM {$membersTable} egm
@@ -218,6 +225,8 @@ final class Invitee
                         gd.food_option_id        AS invitation_food_option_id,
                         gd.beverage_option_id    AS invitation_beverage_option_id,
                         gd.dietary_notes         AS invitation_dietary_notes,
+                        gd.is_vegetarian         AS invitation_is_vegetarian,
+                        gd.is_gluten_free        AS invitation_is_gluten_free,
                         gd.food_confirmed_at     AS invitation_food_confirmed_at,
                         gd.beverage_confirmed_at AS invitation_beverage_confirmed_at,
                         gd.lodging_id            AS invitation_lodging_id,
@@ -230,6 +239,7 @@ final class Invitee
                      SELECT egm.invitee_id, egm.group_id, egm.rsvp_status,
                             egm.registered_at, eig.invite_sent_at,
                             egm.food_option_id, egm.beverage_option_id, egm.dietary_notes,
+                            egm.is_vegetarian, egm.is_gluten_free,
                             egm.food_confirmed_at, egm.beverage_confirmed_at,
                             egm.lodging_id, egm.lodging_is_other, egm.lodging_undisclosed, egm.lodging_confirmed_at
                      FROM {$membersTable} egm
@@ -274,6 +284,8 @@ final class Invitee
                         gd.food_option_id        AS invitation_food_option_id,
                         gd.beverage_option_id    AS invitation_beverage_option_id,
                         gd.dietary_notes         AS invitation_dietary_notes,
+                        gd.is_vegetarian         AS invitation_is_vegetarian,
+                        gd.is_gluten_free        AS invitation_is_gluten_free,
                         gd.food_confirmed_at     AS invitation_food_confirmed_at,
                         gd.beverage_confirmed_at AS invitation_beverage_confirmed_at,
                         gd.lodging_id            AS invitation_lodging_id,
@@ -286,6 +298,7 @@ final class Invitee
                      SELECT egm.invitee_id, egm.group_id, egm.rsvp_status,
                             egm.registered_at, eig.invite_sent_at,
                             egm.food_option_id, egm.beverage_option_id, egm.dietary_notes,
+                            egm.is_vegetarian, egm.is_gluten_free,
                             egm.food_confirmed_at, egm.beverage_confirmed_at,
                             egm.lodging_id, egm.lodging_is_other, egm.lodging_undisclosed, egm.lodging_confirmed_at
                      FROM {$membersTable} egm
@@ -649,6 +662,30 @@ final class Invitee
     // Instance helpers
     // -------------------------------------------------------------------------
 
+    /**
+     * The dietary restrictions checked on the RSVP form for this event,
+     * e.g. "Vegetarian, Gluten-Free". Empty when none are checked.
+     *
+     * @return string
+     */
+    public function dietaryRestrictionsLabel(): string
+    {
+        return self::formatDietaryRestrictions($this->isVegetarian, $this->isGlutenFree);
+    }
+
+    /**
+     * @param bool $isVegetarian
+     * @param bool $isGlutenFree
+     * @return string
+     */
+    public static function formatDietaryRestrictions(bool $isVegetarian, bool $isGlutenFree): string
+    {
+        return implode(', ', array_keys(array_filter([
+            'Vegetarian'  => $isVegetarian,
+            'Gluten-Free' => $isGlutenFree,
+        ])));
+    }
+
     public function fullName(): string
     {
         return trim("{$this->firstName} {$this->lastName}");
@@ -728,6 +765,8 @@ final class Invitee
             foodOptionId:               isset($row->invitation_food_option_id)        && $row->invitation_food_option_id        !== null ? (int) $row->invitation_food_option_id        : null,
             beverageOptionId:           isset($row->invitation_beverage_option_id)    && $row->invitation_beverage_option_id    !== null ? (int) $row->invitation_beverage_option_id    : null,
             dietaryNotes:               $row->invitation_dietary_notes ?? '',
+            isVegetarian:               (bool) ($row->invitation_is_vegetarian  ?? false),
+            isGlutenFree:               (bool) ($row->invitation_is_gluten_free ?? false),
             foodConfirmedAt:            $row->invitation_food_confirmed_at     ?? null,
             beverageConfirmedAt:        $row->invitation_beverage_confirmed_at ?? null,
             lodgingId:                  isset($row->invitation_lodging_id) && $row->invitation_lodging_id !== null ? (int) $row->invitation_lodging_id : null,
@@ -778,6 +817,8 @@ final class Invitee
                         rsvp.beverage_option_id,
                         beverage.label AS beverage_label,
                         rsvp.dietary_notes,
+                        rsvp.is_vegetarian,
+                        rsvp.is_gluten_free,
                         rsvp.food_confirmed_at,
                         rsvp.beverage_confirmed_at
                  FROM {$eventInviteesTable} ei
@@ -785,6 +826,7 @@ final class Invitee
                  LEFT JOIN (
                      SELECT eig.event_id, egm.invitee_id, egm.rsvp_status, egm.registered_at,
                             egm.food_option_id, egm.beverage_option_id, egm.dietary_notes,
+                            egm.is_vegetarian, egm.is_gluten_free,
                             egm.food_confirmed_at, egm.beverage_confirmed_at
                      FROM {$membersTable} egm
                      INNER JOIN {$groupsTable} eig ON eig.id = egm.group_id
@@ -809,6 +851,8 @@ final class Invitee
                 'beverage_option_id'      => isset($row->beverage_option_id) && $row->beverage_option_id !== null ? (int) $row->beverage_option_id : null,
                 'beverage_label'          => $row->beverage_label ?? '',
                 'dietary_notes'           => $row->dietary_notes ?? '',
+                'is_vegetarian'           => (bool) ($row->is_vegetarian ?? false),
+                'is_gluten_free'          => (bool) ($row->is_gluten_free ?? false),
                 'food_confirmed_at'       => $row->food_confirmed_at ?? null,
                 'beverage_confirmed_at'   => $row->beverage_confirmed_at ?? null,
             ];
@@ -847,6 +891,8 @@ final class Invitee
             foodOptionId:               isset($row->invitation_food_option_id)        && $row->invitation_food_option_id        !== null ? (int) $row->invitation_food_option_id        : null,
             beverageOptionId:           isset($row->invitation_beverage_option_id)    && $row->invitation_beverage_option_id    !== null ? (int) $row->invitation_beverage_option_id    : null,
             dietaryNotes:               $row->invitation_dietary_notes ?? '',
+            isVegetarian:               (bool) ($row->invitation_is_vegetarian  ?? false),
+            isGlutenFree:               (bool) ($row->invitation_is_gluten_free ?? false),
             foodConfirmedAt:            $row->invitation_food_confirmed_at     ?? null,
             beverageConfirmedAt:        $row->invitation_beverage_confirmed_at ?? null,
             lodgingId:                  isset($row->invitation_lodging_id) && $row->invitation_lodging_id !== null ? (int) $row->invitation_lodging_id : null,
