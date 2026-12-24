@@ -82,6 +82,40 @@ A full gifts and registry system, managed from the **Gifts & Registry** admin ta
 
 The Gifts admin table supports AJAX live search, sortable columns, and bulk operations.
 
+These are **local gifts**: the plugin stores them, and guests mark them purchased on the site. Gifts imported from MyRegistry (below) work differently: MyRegistry tracks their purchases, and nothing on this site changes them.
+
+### MyRegistry Integrations (read-only import)
+**Gifts & Registry → API Integrations** imports a public MyRegistry registry and shows guests the gifts that are still needed. The import only reads. It never adds, edits, deletes, buys, or marks a gift purchased on MyRegistry; guests buy on MyRegistry itself.
+
+**Setting one up**
+1. Click **Add MyRegistry Integration**. Enter a display name and the registry's public URL, e.g. `https://www.myregistry.com/wedding-registry/some-couple-city/5548078`. The numeric registry ID is taken from the URL and checked. A registry that is already set up is refused.
+2. Choose the events it belongs to. Assignments are many-to-many, and you can also set them from an event's **Gifts & Registry** tab. Nothing is assigned automatically.
+3. Choose how often to refresh: **hourly** (the default) or **every 30 minutes**.
+4. On each event's **Gifts & Registry** tab, decide whether the event's **local gifts are also shown** next to the imported ones. They are off by default for an event with an enabled integration. Events without an integration keep their local registry exactly as before.
+
+The integration list shows each registry's status, last attempt, last success, next run, the error (if any), snapshot age, and product counts. **Sync now** queues a refresh: it runs in WP-Cron and can be repeated after a two-minute cooldown. **View items** lists every cached product, purchased and unavailable ones included. That table is searchable, sortable, paginated and filterable by status, category and store, including an "Uncategorized" filter. Each item has an **Edit details** link and an **Open on MyRegistry** link. Product counts (rows) and unit counts (quantities) are reported separately. Upstream fields are read-only.
+
+**Your own details for imported gifts.** MyRegistry's response has no product description, and its `notes` field holds the registry owner's private notes, which are never shown. Each imported gift can be given a site description, plus categories from the shared category library (bulk assign or remove from the items table). These are stored apart from the imported data, keyed by registry ID and gift ID, so they survive every sync. A gift that disappears from MyRegistry keeps its details for 180 days in case it returns, then they are removed.
+
+**What guests see.** Only gifts that can still be bought: available and partially purchased products with a remaining quantity (`desired − received`, never below 0) and a trusted MyRegistry purchase link. Fully purchased and unavailable products are hidden. So are products whose data contradicts itself (e.g. marked purchased with units still needed, or a purchase link for a different gift): they are marked **Needs review** for admins. The dashboard's **Registry** tab shows cards with the photo, title, store, price (with the regular price when MyRegistry reports a lower sale price), the site description, "N still needed", and a **Purchase gift** button. The button opens MyRegistry's purchase page in a new tab, with no opener and no referrer. Guests can search, filter by price range, category and store, sort, and page through 10 gifts at a time; all of that happens in the browser on already-loaded data. A gift reached through several events is listed once (by registry and gift ID, never by title). Out-of-date or missing data is reported to guests rather than hidden.
+
+**How it reads MyRegistry.** The server talks to MyRegistry's MCP server (`https://mcp.myregistry.com/mcp/v2`, Streamable HTTP, protocol `2025-11-25`) through the WordPress HTTP API, with TLS verification, per-request timeouts, a 40-second total budget, a 2 MB response limit and controlled redirects. The conversation is `initialize` → `notifications/initialized` → `tools/call list_gifts_registry {"registryId": <integer>}`, without filters, so the list is complete. The gifts are read from `result.structuredContent.data.gifts`; the human-readable text and the widget template are never read. Both SSE and plain JSON answers, session IDs, protocol negotiation and one re-initialisation after an expired session are handled. Anonymous read access to the registry was verified on 2026-12-23, so no API key is needed. A registry that needs a visitor password reports `access_denied`; the plugin does not send passwords.
+
+*Documentation vs. the live server (checked 2026-12-23):* MyRegistry's MCP guide shows `registry_id` as a string (`"reg_104820"`) and documents no output schema. The live `tools/list` schema takes `registryId` as an integer, and the live response nests the data under `structuredContent.data`. The plugin follows the live schema. The live data also includes an undocumented optional `salePrice`, which is used when it is lower than `price`.
+
+**Storage.** Everything lives in non-autoloaded options named `eim_registry_*`: configuration (`eim_registry_integrations`), per-event switches (`eim_registry_event_settings`), one snapshot and one status per integration, per-registry gift details, and per-integration sync leases. A snapshot records its schema version, registry ID, sync time and totals. It is replaced only after the whole response has been validated: missing or malformed gift lists, filtered results, a response for another registry, duplicate gift IDs and badly typed gifts are all rejected. A valid empty list is accepted. On any failure the previous snapshot stays in place and keeps being served. Data older than three refresh intervals is flagged to guests as possibly out of date.
+
+**Scheduling and retries.** Each enabled integration has one recurring `eim_registry_sync` event (staggered so registries don't all run at once), and queued or retry runs use `eim_registry_sync_once`. Activation and upgrades reconcile the schedule without contacting MyRegistry. Disabling, deleting and deactivating remove the events. Transient failures retry with exponential backoff (5, 10, 20, 40, then 60 minutes, at most five times). An HTTP `Retry-After` is honoured for up to six hours, and manual syncs wait for it too. Nothing sleeps. Each integration has its own status, retry and lock, so one failing registry doesn't affect another. Runs are serialised by a database lease (atomic insert, compare-and-swap takeover after expiry, owner-checked release). Snapshot writes are fenced by the lease's generation, so a worker that stalled past its lease can't overwrite newer data.
+
+**WP-Cron needs traffic.** WP-Cron only runs when the site gets visits. For dependable refreshes on a quiet site, trigger it from the host instead, e.g. `*/15 * * * * curl -s https://example.com/wp-cron.php?doing_wp_cron > /dev/null` (optionally with `define('DISABLE_WP_CRON', true);`).
+
+**Deactivation and uninstall.** Deactivating removes the cron events and keeps all configuration and data. Deleting the plugin runs `uninstall.php`, which removes only the `eim_registry_*` options and the registry cron events. Every other table and option is left as before.
+
+**Limitations**
+- Cash gifts and linked registries are not shown. Their counts appear as warnings in the admin.
+- The site can only be as complete and current as MyRegistry's answer and the last sync. A gift bought moments ago may still show until the next refresh, and MyRegistry's own page is the authority.
+- Guest access follows the invitation's QR code. `QrCode::cleanupForPastEvents` deletes a code once the code's own event has ended, and it does not wait for later-ending child events (for example, an evening reception after the ceremony). So guests can lose dashboard and registry access after the ceremony ends, even though child events continue. The expiry rules are unchanged by this feature.
+
 ### Invitee Messaging
 A conversation thread system between invitees and the admin, one thread per invitation (the parent event's invitation group). It works for couples and families with a connection group and for individual invitees without one — no artificial connection group is needed. The thread is always resolved on the server from the confirmation code, so one code can't read another invitation's conversation. Invitees send messages through the frontend REST API; admins read and reply from the **Messages** admin tab (the **From** column names the connection group, or the individual for an individual invitation) and from an event's **Messages** tab (one row per invitation). Admin replies are flagged as `is_admin_reply` and are always marked read. Unread message counts are surfaced in the admin list so nothing is missed. Messages written before schema v48 were threaded by connection group only; the upgrade assigns them to their invitation when that is unambiguous, and any that can't be assigned stay visible in their connection group's thread.
 
@@ -244,10 +278,10 @@ JSON endpoints powering the front-end RSVP experience, invitee dashboard, regist
 |--------|----------|-------------|
 | `GET`  | `/wp-json/eim/v1/rsvp`              | Loads the current RSVP flow state — event details, food/beverage options, lodging, all group members, the `next_action` step, and a `child_events` summary. Accepts an optional `event_id` to load a linked child event using the same confirmation code |
 | `POST` | `/wp-json/eim/v1/register`          | Submits RSVP status, food/beverage selections, dietary notes, and lodging choice for the invitation group. Accepts an optional `event_id` to register for a linked child event using the same confirmation code |
-| `GET`  | `/wp-json/eim/v1/dashboard`         | Returns all upcoming registered events for the invitation group, with RSVP details, newsletters, and registry per event |
+| `GET`  | `/wp-json/eim/v1/dashboard`         | Returns all upcoming registered events for the invitation group, with RSVP details, newsletters, and registry per event, plus a combined top-level `registry` |
 | `GET`  | `/wp-json/eim/v1/newsletters`       | Returns published newsletters for all events the group is registered for; supports single-newsletter detail view |
-| `GET`  | `/wp-json/eim/v1/registry`          | Returns registry gifts for all complete, upcoming events accessible from the QR code |
-| `POST` | `/wp-json/eim/v1/registry/purchase` | Marks or unmarks a registry gift as purchased by the invitation group |
+| `GET`  | `/wp-json/eim/v1/registry`          | Returns registry gifts (local gifts, plus imported MyRegistry gifts guests can still buy) for all complete, upcoming events accessible from the QR code |
+| `POST` | `/wp-json/eim/v1/registry/purchase` | Marks or unmarks a **local** registry gift as purchased by the invitation group (imported MyRegistry gifts are bought on MyRegistry) |
 | `GET`  | `/wp-json/eim/v1/request-guest`     | The invitation's additional guest requests, whether another can be sent, and the form for it |
 | `POST` | `/wp-json/eim/v1/request-guest`     | Requests an additional guest, with their RSVP answers, for an admin to approve |
 | `POST` | `/wp-json/eim/v1/request-guest/cancel` | Cancels a request that is still waiting |
@@ -336,6 +370,8 @@ Each item has a **label** (required), optional **description**, an optional **ve
 ### 5 — Build your gifts & registry (optional)
 
 Navigate to **Events Invite Manager → Gifts & Registry** and add the gifts you'd like invitees to be able to purchase. Each gift has a name, description, price, optional website URL, and an optional image. After creating gifts globally, link them to specific events on the event's **Gifts & Registry** tab.
+
+To show a MyRegistry registry instead of (or as well as) local gifts, open **Gifts & Registry → API Integrations**, add the registry's public URL, and assign it to the events it belongs to. See *MyRegistry Integrations* above.
 
 ### 6 — Create an event
 
@@ -477,6 +513,15 @@ Returns published newsletters for all complete, upcoming events accessible from 
 ### `GET /wp-json/eim/v1/registry`
 
 Returns registry gifts for all complete, upcoming events accessible from the confirmation code. Pass `event_id` to filter to one event. Includes purchase status and whether the current group has claimed each gift.
+
+Each event's `registry`, and the combined top-level `registry`, contain:
+
+- `gifts`: local gifts, as before. Empty when an event with a MyRegistry integration isn't set to show local gifts.
+- `include_local`: whether local gifts are shown.
+- `external_gifts`: imported MyRegistry gifts guests can still buy. Fields: `key` (`myregistry:{registryId}:{giftId}`), `registry_id`, `gift_id`, `position`, `title`, `description`, `image_url`, `retailer`, `price_minor`, `currency`, `formatted_price`, `formatted_regular_price`, `desired`, `received`, `remaining`, `is_partially_purchased`, `purchase_url`, `categories`, `event_ids`.
+- `sources`: each source's `state` (`fresh`, `stale` or `unavailable`), `last_synced_at`, `age_seconds` and product counts.
+
+Reading only uses stored snapshots: it never contacts MyRegistry, and guests can't choose a registry or start a sync. Guest responses under `/eim/v1/` are sent with `Cache-Control: no-store, private`. A refusal of `/registry` keeps the usual body: `{success: false, message}`, with `next_action` and `bundle` when the RSVP isn't complete.
 
 ### `POST /wp-json/eim/v1/registry/purchase`
 

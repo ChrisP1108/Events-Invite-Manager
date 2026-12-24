@@ -762,5 +762,9 @@
             new GiftImagePicker();
             new EventPicker('eim-gift-event-picker', { nonce: config.suggestEventsNonce || '' });
         }
+        // MyRegistry integration form (Gifts & Registry → API Integrations).
+        if (config.registryForm?.enabled) {
+            new EventPicker('eim-registry-event-picker', { nonce: config.suggestEventsNonce || '' });
+        }
     });
 })();

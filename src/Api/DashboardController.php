@@ -8,6 +8,7 @@ if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\Newsletter;
+use EventsInviteManager\Services\Registry\RegistryService;
 use EventsInviteManager\Services\RsvpFlowResult;
 use WP_REST_Request;
 use WP_REST_Response;
@@ -48,8 +49,9 @@ class DashboardController extends AbstractApiController
         // Pass requireAttendingMembers: false so every invited event appears on the
         // dashboard, not just ones with at least one attending member. This covers
         // pending invitations, fully declined events, and incomplete RSVP flows.
-        $entries = $this->registeredDashboardEntries($result, $code, false, false);
-        $events  = [];
+        $entries    = $this->registeredDashboardEntries($result, $code, false, false);
+        $events     = [];
+        $registries = [];
 
         foreach ($entries as $entry) {
             $flow        = $entry['flow'];
@@ -59,6 +61,13 @@ class DashboardController extends AbstractApiController
             $newsletters    = $contentAllowed
                 ? Newsletter::publishedForEvent($event->id)
                 : [];
+            $registry       = $contentAllowed
+                ? $this->registryPayloadForEvent($event, $entry['group'])
+                : $this->emptyRegistryPayload();
+
+            if ($contentAllowed) {
+                $registries[] = $registry;
+            }
 
             $events[] = [
                 'event_id'            => $event->id,
@@ -73,9 +82,7 @@ class DashboardController extends AbstractApiController
                 'edit_rsvp_url'     => $this->buildRsvpEditUrl($event, $targetCode),
                 'event'             => $this->dashboardEventPayload($event),
                 'rsvp'              => $this->rsvpSummaryPayload($flow, $targetCode),
-                'registry'          => $contentAllowed
-                    ? $this->registryPayloadForEvent($event, $entry['group'])
-                    : $this->emptyRegistryPayload(),
+                'registry'          => $registry,
                 'newsletters'       => array_map(
                     fn(Newsletter $nl): array => $this->newsletterSummaryPayload($nl),
                     $newsletters
@@ -95,6 +102,8 @@ class DashboardController extends AbstractApiController
             'dashboard_url' => $result->dashboardUrl,
             'bundle'        => $this->bundleSummaryPayload($code),
             'events'        => $events,
+            // Every content-allowed event's registry combined (stored snapshots only).
+            'registry'      => RegistryService::combine($registries),
         ], 200);
     }
 }

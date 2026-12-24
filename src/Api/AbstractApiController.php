@@ -22,6 +22,9 @@ use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpBundleWriter;
 use EventsInviteManager\Services\RsvpFlowResolver;
 use EventsInviteManager\Services\RsvpFlowResult;
+use EventsInviteManager\Services\Registry\RegistryService;
+use WP_Error;
+use WP_REST_Request;
 use WP_REST_Response;
 
 abstract class AbstractApiController
@@ -32,11 +35,45 @@ abstract class AbstractApiController
     public const LODGING_NOTES_MAX = 500;
     public const MESSAGE_MAX       = 5000;
 
+    /** WP_Error code for guest permission failures that keep the `{success:false, …}` envelope. */
+    public const GUEST_DENIED = 'eim_guest_denied';
+
     protected RsvpFlowResolver $resolver;
 
-    public function __construct(?RsvpFlowResolver $resolver = null)
+    protected RegistryService $registry;
+
+    public function __construct(?RsvpFlowResolver $resolver = null, ?RegistryService $registry = null)
     {
         $this->resolver = $resolver ?? new RsvpFlowResolver();
+        $this->registry = $registry ?? RegistryService::fromDefaults();
+    }
+
+    /**
+     * A permission-callback failure that is sent to the guest in the same
+     * `{success: false, message, …}` shape the handlers use (see
+     * guestEnvelopeForPermissionError()).
+     *
+     * @param array<string,mixed> $envelope
+     */
+    protected function guestDenied(int $status, array $envelope): WP_Error
+    {
+        return new WP_Error(self::GUEST_DENIED, (string) ($envelope['message'] ?? ''), ['status' => $status, 'eim_envelope' => $envelope]);
+    }
+
+    /**
+     * Hooked into rest_request_after_callbacks: turns a guestDenied() error
+     * back into the plugin's usual response body, which the theme reads.
+     */
+    public static function guestEnvelopeForPermissionError(mixed $response, mixed $handler, WP_REST_Request $request): mixed
+    {
+        if ($response instanceof WP_Error && $response->get_error_code() === self::GUEST_DENIED) {
+            $data = $response->get_error_data();
+            if (is_array($data) && is_array($data['eim_envelope'] ?? null)) {
+                return new WP_REST_Response($data['eim_envelope'], (int) ($data['status'] ?? 403));
+            }
+        }
+
+        return $response;
     }
 
     protected function validationErrorResponse(array $errors): WP_REST_Response
@@ -414,47 +451,22 @@ abstract class AbstractApiController
     }
 
     /**
-     * Builds the public registry payload for one event.
+     * Builds the public registry payload for one event: local gifts (unless
+     * a MyRegistry integration replaces them) plus available MyRegistry gifts.
+     * See RegistryService::guestPayloadForEvent().
      *
-     * @param InvitationGroup|null $viewerGroup Used only to flag whether it owns a purchase.
+     * @param InvitationGroup|null $viewerGroup Used only to flag whether it owns a local purchase.
      * @return array<string,mixed>
      */
     protected function registryPayloadForEvent(Event $event, ?InvitationGroup $viewerGroup = null): array
     {
-        $gifts       = Gift::forEvent($event->id, '', 'name', 'asc');
-        $purchaseMap = Gift::purchaseDetailsForEvent($event->id);
-        $items       = array_map(
-            fn(Gift $gift): array => $this->giftRegistryItemPayload(
-                $gift,
-                $event->id,
-                $purchaseMap[$gift->id] ?? null,
-                $viewerGroup
-            ),
-            $gifts
-        );
-
-        $purchasedCount = count(array_filter(
-            $items,
-            static fn(array $item): bool => !empty($item['is_purchased'])
-        ));
-
-        return [
-            'count'           => count($items),
-            'purchased_count' => $purchasedCount,
-            'available_count' => count($items) - $purchasedCount,
-            'gifts'           => $items,
-        ];
+        return $this->registry->guestPayloadForEvent($event, $viewerGroup);
     }
 
     /** @return array<string,mixed> */
     protected function emptyRegistryPayload(): array
     {
-        return [
-            'count'           => 0,
-            'purchased_count' => 0,
-            'available_count' => 0,
-            'gifts'           => [],
-        ];
+        return $this->registry->emptyGuestPayload();
     }
 
     /**
@@ -467,35 +479,7 @@ abstract class AbstractApiController
         ?array $purchase = null,
         ?InvitationGroup $viewerGroup = null
     ): array {
-        $isPurchased       = !empty($purchase['is_purchased']);
-        $ownerGroupId      = isset($purchase['purchased_by_group_id']) ? (int) $purchase['purchased_by_group_id'] : null;
-        $ownedByViewer     = $viewerGroup !== null && $ownerGroupId !== null && $ownerGroupId === $viewerGroup->id;
-        $imageThumbnailUrl = $gift->imageUrl('thumbnail');
-        $imageFullUrl      = $gift->imageUrl('full');
-        $imageUrl          = $gift->imageUrl('medium');
-        if ($imageUrl === '') {
-            $imageUrl = $imageFullUrl !== '' ? $imageFullUrl : $imageThumbnailUrl;
-        }
-
-        return [
-            'id'                         => $gift->id,
-            'event_id'                   => $eventId,
-            'name'                       => $gift->name,
-            'description'                => $gift->description,
-            'price_cents'                => $gift->priceCents,
-            'formatted_price'            => $gift->formattedPrice(),
-            'website_url'                => $gift->websiteUrl,
-            'image_attachment_id'        => $gift->imageAttachmentId,
-            'image_alt'                  => $gift->imageAttachmentId > 0 ? ($gift->imageAltText() ?: $gift->name) : '',
-            'image_thumbnail_url'        => $imageThumbnailUrl,
-            'image_url'                  => $imageUrl,
-            'image_full_url'             => $imageFullUrl,
-            'is_purchased'               => $isPurchased,
-            'purchased_at'               => $isPurchased ? ($purchase['purchased_at'] ?? null) : null,
-            'purchased_by_current_group' => $ownedByViewer,
-            'can_mark_purchased'         => !$isPurchased || $ownedByViewer,
-            'can_unmark_purchased'       => $ownedByViewer,
-        ];
+        return $this->registry->localGiftPayload($gift, $eventId, $purchase, $viewerGroup);
     }
 
     /**

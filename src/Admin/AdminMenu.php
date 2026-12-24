@@ -19,6 +19,7 @@ use EventsInviteManager\Admin\Pages\EventsManager\SubPages\MenuItemsPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\CategoriesPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\NewslettersPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\GiftsPage;
+use EventsInviteManager\Admin\Pages\EventsManager\SubPages\RegistryIntegrationsPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\MessagesPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\RequestedInviteesPage;
 use EventsInviteManager\Admin\Pages\EventsManager\SubPages\VendorsPage;
@@ -26,6 +27,10 @@ use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Email\EmailService;
 use EventsInviteManager\Email\TemplateRenderer;
 use EventsInviteManager\Services\QrCodeService;
+use EventsInviteManager\Services\Registry\RegistryScheduler;
+use EventsInviteManager\Services\Registry\RegistryService;
+use EventsInviteManager\Services\Registry\RegistrySyncLock;
+use EventsInviteManager\Services\Registry\RegistrySyncService;
 
 /**
  * Coordinates the plugin's admin menu pages, shared assets, and action dispatch.
@@ -123,11 +128,19 @@ final class AdminMenu
     /** @var MessagesPage Global Messages sub-page handler. */
     private MessagesPage            $messagesPage;
 
+    /** @var RegistryIntegrationsPage Gifts & Registry → API Integrations (MyRegistry). */
+    private RegistryIntegrationsPage $registryIntegrationsPage;
+
     /**
      * Instantiates all sub-page handlers and shared services.
      */
-    public function __construct()
+    public function __construct(?RegistryService $registryService = null, ?RegistrySyncService $registrySync = null, ?RegistryScheduler $registryScheduler = null)
     {
+        $registryService   ??= RegistryService::fromDefaults();
+        $registryScheduler ??= new RegistryScheduler($registryService->settings());
+        $registrySync      ??= new RegistrySyncService($registryService->settings(), $registryService->store(), new RegistrySyncLock(), $registryScheduler);
+        $this->registryIntegrationsPage = new RegistryIntegrationsPage($registryService, $registrySync, $registryScheduler);
+
         $emailService  = new EmailService(new TemplateRenderer());
         $qrCodeService = new QrCodeService();
 
@@ -142,7 +155,8 @@ final class AdminMenu
         $this->newslettersPage        = new NewslettersPage($emailService);
         $this->vendorsPage            = new VendorsPage();
         $this->categoriesPage         = new CategoriesPage();
-        $this->giftsPage              = new GiftsPage();
+        $this->giftsPage              = new GiftsPage($this->registryIntegrationsPage);
+        $this->eventsPage->setRegistryIntegrations($this->registryIntegrationsPage);
         $this->requestedInviteesPage  = new RequestedInviteesPage();
         $this->messagesPage           = new MessagesPage();
 
@@ -234,6 +248,11 @@ final class AdminMenu
         add_action('wp_ajax_eim_suggest_gifts',        [$this->giftsPage,       'handleAjaxSuggestGifts']);
         add_action('wp_ajax_eim_search_event_gifts',   [$this->eventsPage,      'handleAjaxSearchEventGifts']);
         add_action('wp_ajax_eim_search_event_notes',   [$this->eventNotesSection, 'handleAjaxSearch']);
+
+        // Gifts & Registry → API Integrations (MyRegistry).
+        add_action('wp_ajax_eim_search_registry_integrations', [$this->registryIntegrationsPage, 'handleAjaxSearchIntegrations']);
+        add_action('wp_ajax_eim_search_registry_gifts',        [$this->registryIntegrationsPage, 'handleAjaxSearchItems']);
+        add_action('wp_ajax_eim_registry_status',              [$this->registryIntegrationsPage, 'handleAjaxStatus']);
 
         // Requested Invitee Add-Ons.
         add_action('wp_ajax_eim_search_requested_invitees',       [$this->requestedInviteesPage, 'handleAjaxSearch']);
@@ -505,9 +524,29 @@ final class AdminMenu
             ]);
         }
 
+        $registryView = $tab === self::TAB_GIFTS && sanitize_key($_GET['view'] ?? '') === RegistryIntegrationsPage::VIEW;
+        if ($registryView) {
+            wp_enqueue_script('eim-admin-registry', EIM_PLUGIN_URL . 'assets/js/admin-registry.js', ['eim-admin-pagination'], EIM_VERSION, true);
+            wp_localize_script('eim-admin-registry', 'eimRegistryAdmin', [
+                'searchNonce'     => wp_create_nonce('eim_search_registry_integrations_nonce'),
+                'giftSearchNonce' => wp_create_nonce('eim_search_registry_gifts_nonce'),
+                'statusNonce'     => wp_create_nonce('eim_registry_status_nonce'),
+                'table'           => [
+                    'enabled' => !in_array($action, ['add', 'edit', 'items', 'edit_gift'], true),
+                    'sort'    => sanitize_key($_GET['sort'] ?? 'name'),
+                    'order'   => strtolower((string) ($_GET['order'] ?? 'asc')) === 'desc' ? 'desc' : 'asc',
+                ],
+                'gifts'           => [
+                    'enabled' => $action === 'items',
+                    'sort'    => sanitize_key($_GET['sort'] ?? 'position'),
+                    'order'   => strtolower((string) ($_GET['order'] ?? 'asc')) === 'desc' ? 'desc' : 'asc',
+                ],
+            ]);
+        }
+
         $needsGiftsJs = $tab === self::TAB_GIFTS || ($tab === self::TAB_EVENTS && $action === 'edit');
         if ($needsGiftsJs) {
-            if ($tab === self::TAB_GIFTS && in_array($action, ['add', 'edit'], true)) {
+            if ($tab === self::TAB_GIFTS && !$registryView && in_array($action, ['add', 'edit'], true)) {
                 wp_enqueue_media();
             }
 
@@ -516,13 +555,16 @@ final class AdminMenu
                 'searchNonce'        => wp_create_nonce('eim_search_gifts_list_nonce'),
                 'suggestEventsNonce' => wp_create_nonce('eim_suggest_events_nonce'),
                 'suggestGiftsNonce'  => wp_create_nonce('eim_suggest_gifts_nonce'),
+                'registryForm'       => [
+                    'enabled' => $registryView && in_array($action, ['add', 'edit'], true),
+                ],
                 'table'              => [
-                    'enabled' => $tab === self::TAB_GIFTS && !in_array($action, ['add', 'edit'], true),
+                    'enabled' => $tab === self::TAB_GIFTS && !$registryView && !in_array($action, ['add', 'edit'], true),
                     'sort'    => sanitize_key($_GET['sort']  ?? 'name'),
                     'order'   => strtolower((string) ($_GET['order'] ?? 'asc')) === 'desc' ? 'desc' : 'asc',
                 ],
                 'form' => [
-                    'enabled' => $tab === self::TAB_GIFTS && in_array($action, ['add', 'edit'], true),
+                    'enabled' => $tab === self::TAB_GIFTS && !$registryView && in_array($action, ['add', 'edit'], true),
                 ],
                 'eventRegistry' => [
                     'enabled'     => $tab === self::TAB_EVENTS && $action === 'edit',

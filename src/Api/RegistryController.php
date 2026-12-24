@@ -8,37 +8,73 @@ if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Models\Gift;
+use EventsInviteManager\Services\Registry\RegistryService;
+use EventsInviteManager\Services\RsvpFlowResult;
+use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
 
 class RegistryController extends AbstractApiController
 {
+    /** @var \WeakMap<WP_REST_Request, RsvpFlowResult> Resolutions made by the permission callback. */
+    private \WeakMap $authorized;
+
+    public function __construct(?\EventsInviteManager\Services\RsvpFlowResolver $resolver = null, ?RegistryService $registry = null)
+    {
+        parent::__construct($resolver, $registry);
+        $this->authorized = new \WeakMap();
+    }
+
     /**
-     * Handles GET /eim/v1/registry.
-     *
-     * Returns registry gifts for complete, upcoming events accessible from the
-     * provided QR confirmation code. Pass event_id to fetch one event only.
+     * Permission callback for GET /eim/v1/registry: the confirmation code must
+     * resolve to an invitation whose whole event family is complete
+     * (RsvpBundleResolver). Per-event authorisation (each event's own flow,
+     * the eim_guest_content_requires_attendance filter, upcoming families)
+     * happens in registeredDashboardEntries(). Failures keep the usual
+     * `{success: false, …}` body (see guestEnvelopeForPermissionError()).
      */
-    public function handleRegistry(WP_REST_Request $request): WP_REST_Response
+    public function authorizeRegistryRead(WP_REST_Request $request): bool|WP_Error
     {
         $code   = trim((string) $request->get_param('confirmation_code'));
         $result = $this->resolver->resolve($code);
 
         if (!$result->success) {
-            return new WP_REST_Response(
-                ['success' => false, 'message' => $result->message],
-                404
-            );
+            return $this->guestDenied(404, ['success' => false, 'message' => $result->message]);
         }
 
         if ($result->event === null || $result->group === null) {
-            return new WP_REST_Response(['success' => false, 'message' => 'Event or invitation group not found.'], 404);
+            return $this->guestDenied(404, ['success' => false, 'message' => 'Event or invitation group not found.']);
         }
 
         if (($incomplete = $this->incompleteInvitationResponse($code, 'viewing the registry')) !== null) {
-            return $incomplete;
+            return $this->guestDenied($incomplete->get_status(), (array) $incomplete->get_data());
         }
 
+        $this->authorized[$request] = $result;
+
+        return true;
+    }
+
+    /**
+     * Handles GET /eim/v1/registry.
+     *
+     * Returns registry gifts for complete, upcoming events accessible from the
+     * provided QR confirmation code. Pass event_id to fetch one event only.
+     * Each event carries its own payload; the top-level `registry` combines
+     * them, listing a MyRegistry gift reached through several events once.
+     * Only stored snapshots are read: this never contacts MyRegistry.
+     */
+    public function handleRegistry(WP_REST_Request $request): WP_REST_Response
+    {
+        if (!isset($this->authorized[$request])) {
+            $allowed = $this->authorizeRegistryRead($request);
+            if ($allowed instanceof WP_Error) {
+                return self::guestEnvelopeForPermissionError($allowed, null, $request);
+            }
+        }
+
+        $code          = trim((string) $request->get_param('confirmation_code'));
+        $result        = $this->authorized[$request];
         $targetEventId = (int) ($request->get_param('event_id') ?? 0);
         $entries       = $this->registeredDashboardEntries($result, $code, true);
         $events        = [];
@@ -65,9 +101,10 @@ class RegistryController extends AbstractApiController
         }
 
         return new WP_REST_Response([
-            'success' => true,
-            'count'   => count($events),
-            'events'  => $events,
+            'success'  => true,
+            'count'    => count($events),
+            'events'   => $events,
+            'registry' => RegistryService::combine(array_column($events, 'registry')),
         ], 200);
     }
 
@@ -111,8 +148,10 @@ class RegistryController extends AbstractApiController
             ], 403);
         }
 
+        // Only local gifts the event actually lists can be marked; MyRegistry
+        // gifts have no local ID and their purchases are tracked by MyRegistry.
         $gift = Gift::find($giftId);
-        if ($gift === null || !Gift::isLinkedToEvent($giftId, $eventId)) {
+        if ($gift === null || !Gift::isLinkedToEvent($giftId, $eventId) || !$this->registry->settings()->includeLocalGifts($eventId)) {
             return new WP_REST_Response([
                 'success' => false,
                 'message' => 'Gift not found for this event.',

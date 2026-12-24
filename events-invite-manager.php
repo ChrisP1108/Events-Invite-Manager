@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Events Invite Manager
  * Description: Manages the inviting and registration of attendees for events, with custom email templates, budgeting and vendors management, QR code generating functionality, and a front-end registration API.
- * Version:     1.10.0
+ * Version:     1.11.0
  * Requires PHP: 8.1
  * Author:      Chris Paschall
  * License:     GPL-2.0-or-later
@@ -30,7 +30,7 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
     });
 } else {
 
-    define('EIM_VERSION', '1.10.0');
+    define('EIM_VERSION', '1.11.0');
     define('EIM_PLUGIN_FILE', __FILE__);
     define('EIM_PLUGIN_DIR', plugin_dir_path(__FILE__));
     define('EIM_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -38,8 +38,8 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
     require_once EIM_PLUGIN_DIR . 'vendor/autoload.php';
 
     /**
-     * Plugin activation: create the required database tables and schedule the daily
-     * QR code cleanup job.
+     * Plugin activation: create the required database tables, schedule the daily
+     * QR code cleanup job, and schedule each enabled MyRegistry integration's sync.
      *
      * register_activation_hook must be called in the main plugin file to fire reliably.
      * DatabaseManager uses dbDelta for idempotent table creation, so re-activating is safe.
@@ -52,15 +52,19 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
         if (!wp_next_scheduled('eim_daily_qr_cleanup')) {
             wp_schedule_event(time(), 'daily', 'eim_daily_qr_cleanup');
         }
+
+        EventsInviteManager\Plugin::activateRegistrySchedules();
     });
 
     /**
      * Plugin deactivation: tables and data are intentionally preserved so they survive
-     * a deactivate/reactivate cycle. The daily cron job is unscheduled here and will be
-     * re-registered the next time the plugin is activated.
+     * a deactivate/reactivate cycle. The daily cron job and the registry sync jobs are
+     * unscheduled here and re-registered the next time the plugin is activated.
+     * Registry configuration and snapshots are kept; uninstall.php removes them.
      */
     register_deactivation_hook(__FILE__, static function (): void {
         wp_clear_scheduled_hook('eim_daily_qr_cleanup');
+        EventsInviteManager\Plugin::deactivateRegistrySchedules();
     });
 
     add_action('plugins_loaded', static function (): void {

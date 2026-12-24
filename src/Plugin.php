@@ -12,6 +12,12 @@ use EventsInviteManager\Database\DatabaseManager;
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\FileAttachment;
 use EventsInviteManager\Models\QrCode;
+use EventsInviteManager\Services\Registry\RegistryScheduler;
+use EventsInviteManager\Services\Registry\RegistryService;
+use EventsInviteManager\Services\Registry\RegistrySettings;
+use EventsInviteManager\Services\Registry\RegistryStore;
+use EventsInviteManager\Services\Registry\RegistrySyncLock;
+use EventsInviteManager\Services\Registry\RegistrySyncService;
 use EventsInviteManager\Services\RsvpBundleResolver;
 use EventsInviteManager\Services\RsvpFlowResolver;
 use EventsInviteManager\Shortcodes\CalendarLinksShortcode;
@@ -34,6 +40,11 @@ final class Plugin
 
     /** @var RestController Public-facing REST API controller. */
     private RestController $restController;
+
+    /** MyRegistry integrations: guest/admin projections, sync and scheduling. */
+    private RegistryService $registryService;
+    private RegistrySyncService $registrySync;
+    private RegistryScheduler $registryScheduler;
 
     /** Private constructor enforces singleton usage via getInstance(). */
     private function __construct() {}
@@ -63,8 +74,20 @@ final class Plugin
     {
         DatabaseManager::maybeUpgrade();
 
-        $this->adminMenu      = new AdminMenu();
-        $this->restController = new RestController();
+        $registrySettings        = new RegistrySettings();
+        $registryStore           = new RegistryStore();
+        $this->registryScheduler = new RegistryScheduler($registrySettings);
+        $this->registryService   = new RegistryService($registrySettings, $registryStore);
+        $this->registrySync      = new RegistrySyncService($registrySettings, $registryStore, new RegistrySyncLock(), $this->registryScheduler);
+
+        add_filter('cron_schedules', [RegistryScheduler::class, 'addSchedules']);
+        add_action(RegistryScheduler::HOOK_PERIODIC, [$this->registrySync, 'runScheduled']);
+        add_action(RegistryScheduler::HOOK_ONCE, [$this->registrySync, 'runOnce']);
+        // After a plugin update: make the registry schedule match the configuration (no network calls).
+        $this->registryScheduler->maybeReconcileAfterUpgrade();
+
+        $this->adminMenu      = new AdminMenu($this->registryService, $this->registrySync, $this->registryScheduler);
+        $this->restController = new RestController(null, $this->registryService);
 
         $this->adminMenu->register();
         $this->restController->register();
@@ -239,6 +262,38 @@ final class Plugin
     public function runDailyQrCleanup(): void
     {
         QrCode::cleanupForPastEvents();
+    }
+
+    /**
+     * Activation: schedules a recurring registry sync for each enabled
+     * integration. Called from the activation hook, before init() has run.
+     */
+    public static function activateRegistrySchedules(): void
+    {
+        add_filter('cron_schedules', [RegistryScheduler::class, 'addSchedules']);
+        (new RegistryScheduler(new RegistrySettings()))->reconcile();
+    }
+
+    /** Deactivation: removes registry cron events; configuration and snapshots are kept. */
+    public static function deactivateRegistrySchedules(): void
+    {
+        RegistryScheduler::clearAll();
+    }
+
+    /** The shared registry service (also used by the theme's guest routes). */
+    public function registryService(): RegistryService
+    {
+        return $this->registryService ??= RegistryService::fromDefaults();
+    }
+
+    public function registrySync(): RegistrySyncService
+    {
+        return $this->registrySync;
+    }
+
+    public function registryScheduler(): RegistryScheduler
+    {
+        return $this->registryScheduler;
     }
 
     /**

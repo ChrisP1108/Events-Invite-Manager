@@ -7,7 +7,11 @@ namespace EventsInviteManager\Api;
 if (!defined('ABSPATH')) exit;
 
 use EventsInviteManager\Services\GuestText;
+use EventsInviteManager\Services\Registry\RegistryService;
 use EventsInviteManager\Services\RsvpFlowResolver;
+use WP_HTTP_Response;
+use WP_REST_Request;
+use WP_REST_Server;
 
 /**
  * Registers and handles the plugin's public-facing REST API endpoints.
@@ -30,6 +34,11 @@ use EventsInviteManager\Services\RsvpFlowResolver;
  *   POST /wp-json/eim/v1/messages             → MessagesController::handlePostMessage
  *   GET  /wp-json/eim/v1/rsvp-bundle          → RsvpBundleController::handleGetBundle
  *   POST /wp-json/eim/v1/rsvp-bundle          → RsvpBundleController::handleSaveBundle
+ *
+ * Every response under /eim/v1/ is personalised by a confirmation code, so
+ * it is sent with Cache-Control: no-store, private (preventGuestResponseCaching()).
+ * Registry reads use only stored data; no route accepts a MyRegistry
+ * registry ID or starts a sync.
  */
 class RestController
 {
@@ -43,19 +52,39 @@ class RestController
     private MessagesController $messages;
     private RsvpBundleController $bundle;
 
-    public function __construct(?RsvpFlowResolver $resolver = null)
+    public function __construct(?RsvpFlowResolver $resolver = null, ?RegistryService $registryService = null)
     {
+        $registryService ??= RegistryService::fromDefaults();
+
         $this->rsvp         = new RsvpController($resolver);
-        $this->dashboard    = new DashboardController($resolver);
-        $this->newsletter   = new NewsletterController($resolver);
-        $this->registry     = new RegistryController($resolver);
+        $this->dashboard    = new DashboardController($resolver, $registryService);
+        $this->newsletter   = new NewsletterController($resolver, $registryService);
+        $this->registry     = new RegistryController($resolver, $registryService);
         $this->guestRequest = new GuestRequestController($resolver);
         $this->messages     = new MessagesController($resolver);
         $this->bundle       = new RsvpBundleController($resolver);
     }
 
+    /**
+     * Hooked into rest_post_dispatch: guest responses must never be stored by
+     * browsers or shared caches.
+     */
+    public static function preventGuestResponseCaching(WP_HTTP_Response $response, WP_REST_Server $server, WP_REST_Request $request): WP_HTTP_Response
+    {
+        if (str_starts_with($request->get_route(), '/' . self::NAMESPACE . '/')) {
+            $response->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, private');
+            $response->header('Pragma', 'no-cache');
+            $response->header('Expires', '0');
+        }
+
+        return $response;
+    }
+
     public function register(): void
     {
+        add_filter('rest_post_dispatch', [self::class, 'preventGuestResponseCaching'], 20, 3);
+        add_filter('rest_request_after_callbacks', [AbstractApiController::class, 'guestEnvelopeForPermissionError'], 10, 3);
+
         add_action('rest_api_init', function (): void {
             register_rest_route(self::NAMESPACE, '/rsvp', [
                 'methods'             => 'GET',
@@ -109,7 +138,7 @@ class RestController
             register_rest_route(self::NAMESPACE, '/registry', [
                 'methods'             => 'GET',
                 'callback'            => [$this->registry, 'handleRegistry'],
-                'permission_callback' => '__return_true',
+                'permission_callback' => [$this->registry, 'authorizeRegistryRead'],
                 'args'                => [
                     'confirmation_code' => [
                         'required'          => true,

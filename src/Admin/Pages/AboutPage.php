@@ -184,6 +184,7 @@ final class AboutPage extends AbstractAdminPage
                         <p>
                             Go to <strong>Gifts &amp; Registry</strong> and add gifts with a name, description, price, optional website URL, and an optional image.
                             After creating gifts globally, link them to specific events on the event's <strong>Gifts &amp; Registry</strong> tab.
+                            To show a MyRegistry registry, open <strong>API Integrations</strong> on the same tab, add the registry's public URL and assign it to its events.
                             Invitees can mark gifts as purchased from their RSVP dashboard.
                             <a href="<?= esc_url(AdminMenu::tabUrl(AdminMenu::TAB_GIFTS)); ?>">Go to Gifts &amp; Registry →</a>
                         </p>
@@ -398,7 +399,12 @@ final class AboutPage extends AbstractAdminPage
             [
                 'icon'  => 'dashicons-products',
                 'title' => 'Gifts & Registry',
-                'body'  => 'A full gifts and registry system. Gifts are created globally with a name, description, price, optional website URL, and image, then linked to events on the event\'s Gifts & Registry tab. Invitees can view the registry on their dashboard and mark gifts as purchased. Purchase records track which invitation group claimed the gift, and only that group can unmark it.',
+                'body'  => 'A full gifts and registry system. Local gifts are created globally with a name, description, price, optional website URL, and image, then linked to events on the event\'s Gifts & Registry tab. Invitees can view the registry on their dashboard and mark local gifts as purchased. Purchase records track which invitation group claimed the gift, and only that group can unmark it. Imported MyRegistry gifts (below) are bought on MyRegistry and never marked purchased on this site.',
+            ],
+            [
+                'icon'  => 'dashicons-cloud',
+                'title' => 'MyRegistry Integrations',
+                'body'  => 'Gifts & Registry → API Integrations imports a public MyRegistry registry, read-only, through MyRegistry\'s MCP server (list_gifts_registry with an integer registryId; anonymous access, no API key). Assign each registry to its events, here or on the event\'s Gifts & Registry tab, and choose whether the event\'s local gifts are shown too. WP-Cron refreshes it hourly or every 30 minutes (Sync now queues a refresh, with a two-minute cooldown). A snapshot is replaced only after the whole response validates; on any failure the last good snapshot keeps being served. Retries back off up to an hour, Retry-After is honoured, and a database lease prevents overlapping syncs. Guests see only gifts that can still be bought, with "N still needed" and a Purchase gift link to MyRegistry. They can search, filter by price, category and store, sort, and page through 10 at a time. Admins see every cached product with its status (products and units counted separately) and can add a site description and categories, which survive syncs. Cash gifts and linked registries aren\'t shown, and what guests see is MyRegistry\'s data as of the last sync. Guest access follows the invitation\'s QR code, and the daily QR cleanup deletes a code once its own event ends, without waiting for later-ending child events. WP-Cron needs regular traffic or a host cron job. Deactivation keeps the data; uninstalling removes only the eim_registry_* options.',
             ],
             [
                 'icon'  => 'dashicons-format-chat',
@@ -644,7 +650,8 @@ PHP;
                     <code>/wp-json/eim/v1/registry?confirmation_code={code}</code>
                 </div>
                 <div class="eim-about-endpoint-body">
-                    <p>Returns registry gifts for all complete, upcoming events accessible from the confirmation code. Pass <code>event_id</code> to filter to one event. Each gift includes purchase status and a flag indicating whether the current group is the purchasing group.</p>
+                    <p>Returns registry gifts for all complete, upcoming events accessible from the confirmation code. Pass <code>event_id</code> to filter to one event. Each local gift includes purchase status and a flag indicating whether the current group is the purchasing group.</p>
+                    <p>Each event's <code>registry</code>, and the combined top-level <code>registry</code> (which lists a MyRegistry gift reached through several events once), also carry <code>include_local</code>, <code>external_gifts</code> (imported MyRegistry gifts that can still be bought: <code>key</code>, <code>title</code>, <code>image_url</code>, <code>retailer</code>, <code>price_minor</code>, <code>currency</code>, <code>formatted_price</code>, <code>remaining</code>, <code>purchase_url</code>, <code>categories</code>, <code>event_ids</code>, …) and <code>sources</code> (each source's <code>state</code>: <code>fresh</code>, <code>stale</code> or <code>unavailable</code>, with its sync time and counts). Only stored snapshots are read: this never contacts MyRegistry. Responses are sent with <code>Cache-Control: no-store, private</code>.</p>
                 </div>
             </div>
 
@@ -654,7 +661,7 @@ PHP;
                     <code>/wp-json/eim/v1/registry/purchase</code>
                 </div>
                 <div class="eim-about-endpoint-body">
-                    <p>Marks or unmarks a gift as purchased for a specific event. A group can only unmark a gift it previously marked. Fields: <code>confirmation_code</code>, <code>event_id</code>, <code>gift_id</code>, <code>is_purchased</code> (boolean, defaults true). Returns the updated gift object.</p>
+                    <p>Marks or unmarks a <strong>local</strong> gift as purchased for a specific event (imported MyRegistry gifts are bought on MyRegistry; an event set not to show its local gifts refuses this). A group can only unmark a gift it previously marked. Fields: <code>confirmation_code</code>, <code>event_id</code>, <code>gift_id</code>, <code>is_purchased</code> (boolean, defaults true). Returns the updated gift object.</p>
                 </div>
             </div>
 

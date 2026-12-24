@@ -12,20 +12,31 @@ use EventsInviteManager\Models\Category;
 use EventsInviteManager\Models\Event;
 use EventsInviteManager\Models\Gift;
 
+/**
+ * Gifts & Registry. The local gift library lives here; the "API
+ * Integrations" view (?view=integrations) is RegistryIntegrationsPage.
+ */
 final class GiftsPage extends AbstractAdminPage
 {
+    public function __construct(private readonly ?RegistryIntegrationsPage $integrations = null) {}
+
     public function handleAction(string $action): void
     {
         match ($action) {
             'save_gift'         => $this->handleSaveGift(),
             'delete_gift'       => $this->handleDeleteGift(),
             'bulk_delete_gifts' => $this->handleBulkDeleteGifts(),
-            default             => null,
+            default             => $this->integrations?->handleAction($action),
         };
     }
 
     public function renderPage(): void
     {
+        if ($this->integrations !== null && sanitize_key($_GET['view'] ?? '') === RegistryIntegrationsPage::VIEW) {
+            $this->integrations->renderPage();
+            return;
+        }
+
         $action = $_GET['action'] ?? 'list';
 
         match ($action) {
@@ -201,11 +212,13 @@ final class GiftsPage extends AbstractAdminPage
             <h1 class="wp-heading-inline">Gifts &amp; Registry</h1>
             <a href="<?= esc_url($addUrl); ?>" class="page-title-action">Add Gift</a>
             <hr class="wp-header-end">
+            <?php if ($this->integrations !== null) { RegistryIntegrationsPage::renderSubNav('library'); } ?>
 
             <?php $this->renderNotice($message, $error); ?>
 
             <p class="description" style="margin-bottom:16px;">
-                Manage your gift registry. Gifts can be linked to specific events and tracked per-event to see which items have been purchased.
+                Manage your local gift library. Local gifts can be linked to specific events and tracked per-event to see which items have been purchased; guests or you mark them purchased on this site.
+                Gifts imported from MyRegistry are managed under API Integrations instead: their purchases are tracked by MyRegistry and can't be marked here.
             </p>
 
             <?php $this->renderSearchBar(

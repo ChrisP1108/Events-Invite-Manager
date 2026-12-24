@@ -49,6 +49,14 @@ final class EventsPage extends AbstractAdminPage
      * @param EmailService  $emailService  Email sending service.
      * @param QrCodeService $qrCodeService QR code generation service.
      */
+    private ?RegistryIntegrationsPage $registryIntegrations = null;
+
+    /** Supplies the "External registries" section and its save action (wired by AdminMenu). */
+    public function setRegistryIntegrations(RegistryIntegrationsPage $page): void
+    {
+        $this->registryIntegrations = $page;
+    }
+
     public function __construct(EmailService $emailService, QrCodeService $qrCodeService, ?EventNotesSection $notes = null)
     {
         $this->emailService  = $emailService;
@@ -86,6 +94,7 @@ final class EventsPage extends AbstractAdminPage
             'add_gift_to_event'         => $this->handleAddGiftToEvent(),
             'remove_gift_from_event'    => $this->handleRemoveGiftFromEvent(),
             'bulk_remove_gifts_from_event' => $this->handleBulkRemoveGiftsFromEvent(),
+            'save_event_registry_sources' => $this->registryIntegrations?->handleAction($action),
             'add_menu_item_to_event'     => $this->handleAddMenuItemToEvent(),
             'remove_menu_item_from_event' => $this->handleRemoveMenuItemFromEvent(),
             'bulk_remove_menu_items_from_event' => $this->handleBulkRemoveMenuItemsFromEvent(),
@@ -3761,8 +3770,12 @@ final class EventsPage extends AbstractAdminPage
         $addGiftUrl = AdminMenu::tabUrl(AdminMenu::TAB_GIFTS, ['action' => 'add']);
         ?>
         <h2 style="margin-top:20px;">Gifts &amp; Registry</h2>
+
+        <?php $this->registryIntegrations?->renderEventSection($event); ?>
+
+        <h3>Local gifts</h3>
         <p class="description" style="margin-bottom:12px;">
-            Registry gifts linked to this event. Guests who have completed RSVP can view these from their dashboard and mark a gift as purchased.
+            Local library gifts linked to this event. Guests who have completed RSVP can view these from their dashboard, and local purchases are tracked on this site.
         </p>
 
         <p style="margin-bottom:12px;">

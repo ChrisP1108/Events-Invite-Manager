@@ -1577,3 +1577,71 @@ img {
 tr.eim-pay-due-soon td {
     background-color: rgba(214, 54, 56, 0.07) !important;
 }
+/* ── Gifts & Registry → API Integrations (MyRegistry) ─────────────────────── */
+
+.eim-subnav { margin: 6px 0 4px; }
+
+.eim-inline-form { display: inline; margin: 0; }
+.eim-inline-form .button-link { vertical-align: baseline; }
+
+.eim-registry-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 1.6;
+    background: #f0f0f1;
+    color: #50575e;
+}
+.eim-registry-badge-ok      { background: #edfaef; color: #00701a; }
+.eim-registry-badge-info    { background: #f0f6fc; color: #135e96; }
+.eim-registry-badge-warning { background: #fcf9e8; color: #8a6100; }
+.eim-registry-badge-error   { background: #fcf0f1; color: #b32d2e; }
+.eim-registry-badge-muted   { background: #f0f0f1; color: #646970; }
+
+.eim-registry-status-panel {
+    margin: 16px 0;
+    padding: 14px 16px;
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    background: #fff;
+}
+.eim-registry-status-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+.eim-registry-status-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 8px 24px;
+    margin: 0;
+}
+.eim-registry-status-grid dt { font-weight: 600; color: #1d2327; }
+.eim-registry-status-grid dd { margin: 2px 0 0; }
+.eim-registry-status-panel .notice.inline { margin: 12px 0 0; }
+
+.eim-registry-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0; }
+
+.eim-registry-gift { display: flex; align-items: flex-start; gap: 10px; }
+.eim-registry-gift-thumb {
+    flex: 0 0 48px;
+    width: 48px;
+    height: 48px;
+    object-fit: contain;
+    background: #f6f7f7;
+    border: 1px solid #dcdcde;
+    border-radius: 3px;
+}
+.eim-registry-gift-thumb-empty { display: inline-flex; align-items: center; justify-content: center; color: #999; }
+
+.eim-registry-gift-summary { display: flex; gap: 16px; align-items: flex-start; margin: 16px 0; }
+.eim-registry-gift-summary img { width: 120px; height: 120px; object-fit: contain; background: #f6f7f7; border: 1px solid #dcdcde; }
+.eim-registry-gift-summary dt { font-weight: 600; }
+.eim-registry-gift-summary dd { margin: 2px 0 10px; }
+
+.eim-event-registry-sources {
+    border: 1px solid #dcdcde;
+    border-radius: 4px;
+    padding: 12px 14px;
+    background: #f6f7f7;
+    margin: 8px 0 20px;
+}
+.eim-event-registry-sources h3 { margin: 0 0 8px; font-size: 14px; }
+.eim-event-registry-option { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
