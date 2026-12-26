@@ -476,6 +476,7 @@ final class RsvpBundleWriter
         $current = RsvpStay::forGroup($bundle->rootGroup->id);
         $group   = InvitationGroup::find($stayEntry['group']->id);
         $others  = [];
+        $staying = 0;
 
         foreach (($group?->getMembers() ?? []) as $member) {
             $stay = $current[$member->id] ?? null;
@@ -488,6 +489,8 @@ final class RsvpBundleWriter
                 return false;
             }
 
+            $staying++;
+
             if ($stay->choice === RsvpStay::CHOICE_OTHER && $stay->details !== '') {
                 $others[$member->id] = trim($member->firstName) . ': ' . $stay->details;
             }
@@ -495,7 +498,8 @@ final class RsvpBundleWriter
 
         if ($stays !== []) {
             $details = array_unique(array_map(static fn(string $o): string => substr($o, strpos($o, ': ') + 2), $others));
-            $summary = count($details) === 1 ? reset($details) : implode('; ', $others);
+            // A place without a name reads as everyone's, so only drop the names when it is.
+            $summary = count($details) === 1 && count($others) === $staying ? reset($details) : implode('; ', $others);
 
             return InvitationGroup::updateLodgingDetails($stayEntry['group']->id, null, mb_substr($summary, 0, self::LODGING_NOTES_MAX));
         }
